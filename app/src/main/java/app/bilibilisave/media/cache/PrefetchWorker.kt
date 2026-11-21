@@ -32,6 +32,12 @@ class PrefetchWorker(
         var processed = 0
         var refills = 0
 
+        // A video is playing: do not compete with it for bandwidth or for the media cache.
+        if (PlaybackGuard.isActive) {
+            Log.i(TAG, "foreground playback active, deferring prefetch")
+            return Result.retry()
+        }
+
         // Videos cached before danmaku caching existed still need their comments.
         runCatching { PrefetchEngine.backfillDanmaku(ServiceLocator.api, MAX_DANMAKU_BACKFILL) }
             .onSuccess { if (it > 0) Log.i(TAG, "danmaku backfilled=$it") }
@@ -40,6 +46,11 @@ class PrefetchWorker(
             processed < MAX_PER_RUN &&
             System.currentTimeMillis() - startedAt < MAX_RUN_MILLIS
         ) {
+            // Re-checked every iteration: the user can open the player at any moment.
+            if (PlaybackGuard.isActive) {
+                Log.i(TAG, "foreground playback started, pausing prefetch after $processed items")
+                return Result.retry()
+            }
             val job = PrefetchQueue.next(applicationContext)
             if (job == null) {
                 if (refills >= MAX_REFILLS || !needsMore(ServiceLocator.settings.quotaBytes)) break

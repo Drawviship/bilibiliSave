@@ -7,6 +7,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -433,13 +435,37 @@ private fun ChoiceDialog(
     )
 }
 
+/**
+ * Shown over the video while the manifest is resolving or the decoder has no data yet.
+ *
+ * Without this the player is just a black rectangle for however long the request takes, which
+ * reads as "the app froze".
+ */
+@Composable
+fun PlayerLoadingOverlay(text: String, modifier: Modifier = Modifier) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color.Black.copy(alpha = 0.5f))
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        CircularProgressIndicator(
+            modifier = Modifier.size(22.dp),
+            strokeWidth = 2.dp,
+            color = ACCENT,
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(text = text, color = Color.White.copy(alpha = 0.9f), fontSize = 11.sp)
+    }
+}
+
 /** Center hint used by the brightness/volume/seek gestures. */
 @Composable
 fun GestureHint(
     text: String,
     modifier: Modifier = Modifier,
-) {
-    Box(
+) {    Box(
         modifier = modifier
             .clip(RoundedCornerShape(8.dp))
             .background(Color.Black.copy(alpha = 0.75f))

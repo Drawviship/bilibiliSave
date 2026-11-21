@@ -65,6 +65,7 @@ object PrefetchEngine {
             // Cache the comments together with the bytes: a cached video must be watchable —
             // and feel complete — with no network at all.
             prefetchDanmaku(api, job.cid, job.duration.takeIf { it > 0 } ?: info.timelength / 1000)
+            prefetchDetailAndComments(api, job.bvid)
 
             Log.i(TAG, "prefetched ${job.bvid}/${job.cid} (${video.height}p, ${video.codecs})")
             return true
@@ -134,6 +135,21 @@ object PrefetchEngine {
             done++
         }
         return done
+    }
+
+    /**
+     * Caches the description and the first page of comments for a prefetched video.
+     *
+     * Comments are addressed by `aid`, which a `BV…` key does not carry, so this goes through the
+     * view endpoint once and reuses the result for the 简介 pane as well.
+     */
+    private suspend fun prefetchDetailAndComments(api: BiliApi, videoKey: String) {
+        val detail = runCatching { api.videoDetail(videoKey) }.getOrNull() ?: return
+        CommentStore.writeDetail(videoKey, detail)
+        val oid = detail.aid.takeIf { it > 0 } ?: return
+        val feed = runCatching { api.comments(oid, page = 1) }.getOrNull() ?: return
+        CommentStore.writePage(videoKey, 1, feed.total, feed.comments)
+        Log.i(TAG, "comments $videoKey: page1=${feed.comments.size}/${feed.total}")
     }
 
     private const val SEGMENT_SECONDS = 360L

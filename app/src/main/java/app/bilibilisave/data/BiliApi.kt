@@ -1,11 +1,15 @@
 package app.bilibilisave.data
 
 import app.bilibilisave.core.model.AppFeedEnvelope
+import app.bilibilisave.core.model.Comment
+import app.bilibilisave.core.model.CommentFeed
+import app.bilibilisave.core.model.CommentPageInfo
 import app.bilibilisave.core.model.FeedItem
 import app.bilibilisave.core.model.NavData
 import app.bilibilisave.core.model.PlayInfo
 import app.bilibilisave.core.model.QrGenerateData
 import app.bilibilisave.core.model.QrPollData
+import app.bilibilisave.core.model.VideoDetail
 import app.bilibilisave.core.net.ApiResponse
 import app.bilibilisave.core.net.BiliApiException
 import app.bilibilisave.core.net.BiliConstants
@@ -344,6 +348,99 @@ class BiliApi(
         return rawGetBytes(url)
     }
 
+    // ---------------------------------------------------------------------------------------
+    // Video detail + comments
+    // ---------------------------------------------------------------------------------------
+
+    /** `GET /x/web-interface/wbi/view` — title, description, publish time, stats, page list. */
+    suspend fun videoDetail(videoKey: String): VideoDetail {
+        val params = buildMap {
+            if (videoKey.startsWith("av")) {
+                put("aid", videoKey.removePrefix("av"))
+            } else {
+                put("bvid", videoKey)
+            }
+        }
+        val query = wbi.signQuery(params)
+        val parsed = get<ApiResponse<VideoDetail>>(
+            "${BiliConstants.API_HOST}/x/web-interface/wbi/view?$query",
+        )
+        if (parsed.code != 0) {
+            throw BiliApiException(parsed.code, parsed.message)
+        }
+        return parsed.data ?: throw BiliApiException(-1, "view returned no data")
+    }
+
+    /**
+     * Root-level comments (`/x/v2/reply`, the classic unsigned endpoint — it is the most
+     * tolerant of the three comment APIs and needs no WBI signature).
+     *
+     * [sort] 0 = newest first, 2 = by popularity (what the app shows by default).
+     */
+    suspend fun comments(
+        oid: Long,
+        page: Int = 1,
+        pageSize: Int = 20,
+        sort: Int = COMMENT_SORT_HOT,
+    ): CommentFeed {
+        val url = buildString {
+            append("${BiliConstants.API_HOST}/x/v2/reply")
+            append("?type=1&oid=$oid&pn=$page&ps=$pageSize&sort=$sort")
+        }
+        val parsed = get<ApiResponse<CommentPageData>>(url)
+        if (parsed.code != 0) {
+            throw BiliApiException(parsed.code, parsed.message)
+        }
+        val data = parsed.data ?: return CommentFeed(page = page)
+        val pinned = data.upper?.top
+        val threads = data.replies
+        // The pinned comment is a normal thread that the server also returns in `replies` in
+        // some responses; de-duplicate so it does not show twice.
+        val merged = if (pinned != null && threads.none { it.rpid == pinned.rpid }) {
+            listOf(pinned) + threads
+        } else {
+            threads
+        }
+        return CommentFeed(
+            comments = merged,
+            total = data.page?.count ?: merged.size,
+            page = page,
+        )
+    }
+
+    /** Replies inside one thread (`/x/v2/reply/reply`). */
+    suspend fun commentReplies(
+        oid: Long,
+        root: Long,
+        page: Int = 1,
+        pageSize: Int = 10,
+    ): CommentFeed {
+        val url = "${BiliConstants.API_HOST}/x/v2/reply/reply" +
+            "?type=1&oid=$oid&root=$root&pn=$page&ps=$pageSize"
+        val parsed = get<ApiResponse<CommentPageData>>(url)
+        if (parsed.code != 0) {
+            throw BiliApiException(parsed.code, parsed.message)
+        }
+        val data = parsed.data ?: return CommentFeed(page = page)
+        return CommentFeed(
+            comments = data.replies,
+            total = data.page?.count ?: data.replies.size,
+            page = page,
+        )
+    }
+
+    @Serializable
+    private data class CommentPageData(
+        val page: CommentPageInfo? = null,
+        val replies: List<Comment> = emptyList(),
+        val upper: CommentUpper? = null,
+    )
+
+    @Serializable
+    private data class CommentUpper(
+        val top: Comment? = null,
+    )
+
     /**
      * App-side recommendation feed (`app.bilibili.com/x/v2/feed/index`), signed with the legacy
      * appkey scheme. Uses an `idx` cursor instead of the web's `fresh_idx`.
@@ -410,6 +507,10 @@ class BiliApi(
         const val COOKIE_TICKET_EXPIRES = "bili_ticket_expires"
 
         const val NAV_TAG = "BiliNav"
+
+        /** `sort` for `/x/v2/reply`: 0 = newest, 2 = hottest. */
+        const val COMMENT_SORT_TIME = 0
+        const val COMMENT_SORT_HOT = 2
 
         /** Session cookies carried as query parameters on the QR poll redirect URL. */
         val LOGIN_COOKIE_KEYS = listOf(

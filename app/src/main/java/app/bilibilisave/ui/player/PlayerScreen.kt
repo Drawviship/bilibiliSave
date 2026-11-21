@@ -13,6 +13,12 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.runtime.mutableIntStateOf
+import app.bilibilisave.core.model.Comment
+import app.bilibilisave.core.model.VideoDetail
+import app.bilibilisave.media.cache.CommentStore
+import app.bilibilisave.media.cache.PlaybackGuard
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -142,7 +148,33 @@ fun PlayerScreen(
     var pendingDelete by remember { mutableStateOf(false) }
     var deleteDone by remember { mutableStateOf(false) }
 
+    // True aspect ratio of the video (width / height). Drives the player container shape and
+    // whether "fullscreen" means "rotate to landscape" or "fill the screen upright".
+    var videoAspect by remember { mutableFloatStateOf(16f / 9f) }
+    val isVerticalVideo = videoAspect < 1f
+    var isBuffering by remember { mutableStateOf(false) }
+
+    // --- below-the-video panes -----------------------------------------------------------
+    var selectedTab by remember { mutableStateOf(PlayerTab.INTRO) }
+    var detail by remember { mutableStateOf<VideoDetail?>(null) }
+    var detailLoading by remember { mutableStateOf(false) }
+
+    var comments by remember { mutableStateOf<List<Comment>>(emptyList()) }
+    var commentTotal by remember { mutableIntStateOf(0) }
+    var commentPage by remember { mutableIntStateOf(0) }
+    var commentsLoading by remember { mutableStateOf(true) }
+    var commentsLoadingMore by remember { mutableStateOf(false) }
+    var commentsFromCache by remember { mutableStateOf(false) }
+    var commentError by remember { mutableStateOf<String?>(null) }
+
+    var expandedThread by remember { mutableLongStateOf(0L) }
+    var threadReplies by remember { mutableStateOf<List<Comment>>(emptyList()) }
+    var threadLoading by remember { mutableStateOf(false) }
+
     val videoKey = video.videoKey
+    // Comments are addressed by aid; feed items carry it for the App source, and for BV-only
+    // items it arrives with the detail payload.
+    val commentOid = remember(detail, video.id) { detail?.aid?.takeIf { it > 0 } ?: video.id }
 
     // The player draws edge-to-edge, so the status bar and the punch-hole camera sit on top of
     // the window. The layout reserves a matching black strip above the video instead of drawing
@@ -157,8 +189,11 @@ fun PlayerScreen(
 
     // The strip above the video is black, so the status bar icons must switch to light for the
     // duration of this screen and go back to the theme's dark icons afterwards.
+    //
+    // This is also where background prefetching is paused for the duration of the screen.
     DisposableEffect(Unit) {
         activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        PlaybackGuard.enter()
         val controller = activity?.let {
             WindowCompat.getInsetsController(it.window, it.window.decorView)
         }
@@ -169,6 +204,9 @@ fun PlayerScreen(
             if (previousLightStatusBars != null) {
                 controller.isAppearanceLightStatusBars = previousLightStatusBars
             }
+            if (PlaybackGuard.exit()) {
+                ServiceLocator.ensureBackgroundFill()
+            }
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             activity?.let { act ->
                 WindowCompat.getInsetsController(act.window, act.window.decorView)
@@ -178,11 +216,14 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(isFullscreen) {
-        activity?.requestedOrientation = if (isFullscreen) {
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        } else {
-            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    LaunchedEffect(isFullscreen, isVerticalVideo) {
+        // A vertical upload stays vertical: rotating it to landscape only adds black bars on
+        // both sides and shrinks the picture. "Fullscreen" for those means filling the screen
+        // upright, which the layout already does.
+        activity?.requestedOrientation = when {
+            !isFullscreen -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            isVerticalVideo -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
         val controller = activity?.let {
             WindowCompat.getInsetsController(it.window, it.window.decorView)
@@ -355,6 +396,103 @@ fun PlayerScreen(
         }
     }
 
+    // --- 简介 + 评论 -----------------------------------------------------------------------
+
+    fun applyAspect(width: Int, height: Int) {
+        if (width > 0 && height > 0) videoAspect = width.toFloat() / height
+    }
+
+    fun loadMoreComments() {
+        if (commentsLoading || commentsLoadingMore || commentOid <= 0) return
+        val next = commentPage + 1
+        scope.launch {
+            commentsLoadingMore = true
+            val feed = runCatching { ServiceLocator.api.comments(commentOid, next) }.getOrNull()
+            if (feed != null && feed.comments.isNotEmpty()) {
+                comments = comments + feed.comments
+                commentTotal = feed.total
+                commentPage = next
+                withContext(Dispatchers.IO) {
+                    CommentStore.writePage(videoKey, next, feed.total, feed.comments)
+                }
+            }
+            commentsLoadingMore = false
+        }
+    }
+
+    fun toggleThread(comment: Comment) {
+        if (expandedThread == comment.rpid) {
+            expandedThread = 0L
+            threadReplies = emptyList()
+            return
+        }
+        expandedThread = comment.rpid
+        threadReplies = emptyList()
+        threadLoading = true
+        scope.launch {
+            withContext(Dispatchers.IO) { CommentStore.readReplies(videoKey, comment.rpid) }
+                ?.let { if (expandedThread == comment.rpid) threadReplies = it.comments }
+            val feed = runCatching {
+                ServiceLocator.api.commentReplies(commentOid, comment.rpid)
+            }.getOrNull()
+            if (feed != null) {
+                if (expandedThread == comment.rpid) threadReplies = feed.comments
+                withContext(Dispatchers.IO) {
+                    CommentStore.writeReplies(videoKey, comment.rpid, 1, feed.total, feed.comments)
+                }
+            }
+            threadLoading = false
+        }
+    }
+
+    // Description: cached copy first so an offline video still shows its 简介, then refreshed.
+    LaunchedEffect(videoKey) {
+        detailLoading = true
+        withContext(Dispatchers.IO) { CommentStore.readDetail(videoKey) }?.let { cached ->
+            detail = cached
+            cached.dimension?.let { applyAspect(it.width, it.height) }
+        }
+        runCatching { ServiceLocator.api.videoDetail(videoKey) }
+            .onSuccess { fresh ->
+                detail = fresh
+                fresh.dimension?.let { applyAspect(it.width, it.height) }
+                withContext(Dispatchers.IO) { CommentStore.writeDetail(videoKey, fresh) }
+            }
+            .onFailure { android.util.Log.w("PlayerDetail", "view failed for $videoKey", it) }
+        detailLoading = false
+    }
+
+    // Comments: cached page 1 immediately, then the network replaces it; more pages on demand.
+    LaunchedEffect(videoKey, commentOid) {
+        val oid = commentOid
+        if (oid <= 0) {
+            commentsLoading = false
+            commentError = "缺少 aid，无法加载评论"
+            return@LaunchedEffect
+        }
+        withContext(Dispatchers.IO) { CommentStore.readPage(videoKey, 1) }?.let { cached ->
+            comments = cached.comments
+            commentTotal = cached.total
+            commentPage = 1
+            commentsFromCache = true
+        }
+        commentsLoading = comments.isEmpty()
+        val feed = runCatching { ServiceLocator.api.comments(oid, 1) }.getOrNull()
+        if (feed != null) {
+            comments = feed.comments
+            commentTotal = feed.total
+            commentPage = 1
+            commentsFromCache = false
+            commentError = null
+            withContext(Dispatchers.IO) {
+                CommentStore.writePage(videoKey, 1, feed.total, feed.comments)
+            }
+        } else if (comments.isEmpty()) {
+            commentError = "评论加载失败，检查网络后重试"
+        }
+        commentsLoading = false
+    }
+
     // --- UI ticker -----------------------------------------------------------------------
     LaunchedEffect(Unit) {
         while (true) {
@@ -365,6 +503,7 @@ fun PlayerScreen(
                 positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
             }
             isPlaying = exoPlayer.isPlaying
+            isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING
         }
     }
 
@@ -418,8 +557,8 @@ fun PlayerScreen(
             .background(MaterialTheme.colorScheme.background),
     ) {
         // The status bar and the punch-hole camera get their own black strip above the video.
-        // The video keeps a clean 16:9 rectangle below it: nothing is hidden behind the cutout,
-        // and the strip is the same black as the player so it reads as part of the video.
+        // The video keeps a clean rectangle below it: nothing is hidden behind the cutout, and
+        // the strip is the same black as the player so it reads as part of the video.
         if (!fullscreenActive) {
             Spacer(
                 modifier = Modifier
@@ -429,13 +568,19 @@ fun PlayerScreen(
             )
         }
 
-        Box(
-            modifier = if (fullscreenActive) {
-                Modifier.fillMaxSize()
-            } else {
-                Modifier.fillMaxWidth().aspectRatio(16f / 9f)
-            }.background(Color.Black),
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color.Black),
         ) {
+            // Vertical uploads get a vertical stage instead of a letterboxed 16:9 one, capped so
+            // the panes below still fit. Horizontal uploads stay on 16:9.
+            val stageHeight = when {
+                fullscreenActive -> maxHeight
+                isVerticalVideo -> (maxWidth / videoAspect).coerceAtMost(maxHeight * 0.62f)
+                else -> maxWidth / (16f / 9f)
+            }
+            Box(modifier = Modifier.fillMaxWidth().height(stageHeight)) {
             AndroidView(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
@@ -532,10 +677,12 @@ fun PlayerScreen(
                     },
             )
 
-            if (isLoading) {
-                CircularProgressIndicator(
+            // A player that shows nothing while it buffers reads as "frozen". Show what is
+            // happening: resolving the manifest vs. waiting for the decoder to have data.
+            if (isLoading || isBuffering) {
+                PlayerLoadingOverlay(
+                    text = if (isLoading) "正在解析播放地址…" else "缓冲中…",
                     modifier = Modifier.align(Alignment.Center),
-                    color = Color(0xFF00AEEC),
                 )
             }
 
@@ -617,120 +764,47 @@ fun PlayerScreen(
                         ),
                 )
             }
+            }
         }
 
         if (!fullscreenActive) {
-            InfoPanel(
-                video = video,
-                playingFromCache = playingFromCache,
-                errorText = errorText,
-                danmakuCount = danmakuItems.size,
-                danmakuFromCache = danmakuFromCache,
+            VideoTabRow(
+                selected = selectedTab,
+                commentCount = if (commentTotal > 0) commentTotal else comments.size,
+                onSelect = { selectedTab = it },
             )
-        }
-    }
-}
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
 
-/**
- * Everything below the video, kept tight on purpose.
- *
- * Bilibili's own player puts a single tab row under the video; there is no room here for a
- * three-line header plus a paragraph of gesture instructions, which is what previously pushed
- * the page into a wall of empty space.
- */
-@Composable
-private fun InfoPanel(
-    video: FeedItem,
-    playingFromCache: Boolean,
-    errorText: String?,
-    danmakuCount: Int,
-    danmakuFromCache: Boolean,
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .navigationBarsPadding()
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-    ) {
-        Text(
-            text = video.title.orEmpty(),
-            color = MaterialTheme.colorScheme.onBackground,
-            fontSize = 15.sp,
-            lineHeight = 20.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
+            Box(modifier = Modifier.weight(1f)) {
+                when (selectedTab) {
+                    PlayerTab.INTRO -> IntroPane(
+                        video = video,
+                        detail = detail,
+                        detailLoading = detailLoading,
+                        danmakuCount = danmakuItems.size,
+                        danmakuFromCache = danmakuFromCache,
+                        playingFromCache = playingFromCache,
+                        errorText = errorText,
+                    )
 
-        Row(
-            modifier = Modifier.padding(top = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = video.owner?.name.orEmpty(),
-                color = MaterialTheme.colorScheme.primary,
-                fontSize = 12.sp,
-            )
-            val views = video.stat?.view ?: 0
-            if (views > 0) {
-                Text(
-                    text = " · ${formatCount(views)}播放",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 11.sp,
-                )
+                    PlayerTab.COMMENTS -> CommentPane(
+                        comments = comments,
+                        total = commentTotal,
+                        loading = commentsLoading,
+                        loadingMore = commentsLoadingMore,
+                        fromCache = commentsFromCache,
+                        error = commentError,
+                        hasMore = commentTotal > comments.size,
+                        onLoadMore = { loadMoreComments() },
+                        onOpenThread = { toggleThread(it) },
+                        expandedThread = expandedThread,
+                        threadReplies = threadReplies,
+                        threadLoading = threadLoading,
+                    )
+                }
             }
         }
-
-        HorizontalDivider(
-            modifier = Modifier.padding(top = 10.dp),
-            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f),
-        )
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            StatChip(if (danmakuCount > 0) "弹幕 ${formatCount(danmakuCount.toLong())}" else "无弹幕")
-            if (playingFromCache) {
-                // "Playing from cache" is not the same as "offline": the cache is preferred even
-                // when a network is available, because it starts instantly.
-                StatChip(if (danmakuFromCache) "离线可看" else "本地缓存")
-            }
-        }
-
-        errorText?.let { message ->
-            Text(
-                text = message,
-                color = MaterialTheme.colorScheme.error,
-                fontSize = 12.sp,
-                modifier = Modifier.padding(top = 10.dp),
-            )
-        }
-
-        Text(
-            text = "手势：左半屏上下滑调亮度 · 右半屏调音量 · 横滑拖进度 · 双击暂停",
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            fontSize = 10.sp,
-            modifier = Modifier.padding(top = 14.dp, bottom = 16.dp),
-        )
     }
-}
-
-@Composable
-private fun StatChip(text: String) {
-    Text(
-        text = text,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        fontSize = 10.sp,
-        modifier = Modifier
-            .clip(RoundedCornerShape(4.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
-            .padding(horizontal = 6.dp, vertical = 3.dp),
-    )
 }
 
 private enum class GestureMode { NONE, SEEK, BRIGHTNESS, VOLUME }

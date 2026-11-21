@@ -11,6 +11,7 @@ import app.bilibilisave.data.AccountStore
 import app.bilibilisave.data.BiliApi
 import app.bilibilisave.media.cache.CacheSettings
 import app.bilibilisave.media.cache.CachedMetaStore
+import app.bilibilisave.media.cache.CommentStore
 import app.bilibilisave.media.cache.DanmakuStore
 import app.bilibilisave.media.cache.DislikeStore
 import app.bilibilisave.media.cache.PrefetchQueue
@@ -65,6 +66,7 @@ object ServiceLocator {
             VodCache.init(app, settings.quotaBytes)
             CachedMetaStore.init(app)
             DanmakuStore.init(app)
+            CommentStore.init(app)
             WatchHistory.init(app)
             DislikeStore.init(app)
             PrefetchQueue.init(app)
