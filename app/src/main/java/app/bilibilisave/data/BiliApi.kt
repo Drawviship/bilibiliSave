@@ -2,7 +2,10 @@ package app.bilibilisave.data
 
 import app.bilibilisave.core.model.AppFeedEnvelope
 import app.bilibilisave.core.model.FeedItem
+import app.bilibilisave.core.model.NavData
 import app.bilibilisave.core.model.PlayInfo
+import app.bilibilisave.core.model.QrGenerateData
+import app.bilibilisave.core.model.QrPollData
 import app.bilibilisave.core.net.ApiResponse
 import app.bilibilisave.core.net.BiliApiException
 import app.bilibilisave.core.net.BiliConstants
@@ -14,6 +17,7 @@ import app.bilibilisave.core.net.await
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import okhttp3.FormBody
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -215,6 +219,98 @@ class BiliApi(
         }.getOrDefault(false)
     }
 
+    // ---------------------------------------------------------------------------------------
+    // QR-code login
+    // ---------------------------------------------------------------------------------------
+
+    /** Requests a fresh login QR code. Valid for ~180 seconds. */
+    suspend fun qrGenerate(): QrGenerateData {
+        val url = "${BiliConstants.PASSPORT_HOST}/x/passport-login/web/qrcode/generate"
+        val parsed = get<ApiResponse<QrGenerateData>>(url)
+        return parsed.data?.takeIf { it.qrcodeKey.isNotBlank() && it.url.isNotBlank() }
+            ?: throw BiliApiException(
+                parsed.code,
+                parsed.message?.ifBlank { "二维码获取失败" } ?: "二维码获取失败",
+            )
+    }
+
+    /**
+     * Polls the QR login status. The caller loops on this until [QrPollData.code] is
+     * [QrPollData.SUCCESS], [QrPollData.EXPIRED] or an error.
+     */
+    suspend fun qrPoll(qrcodeKey: String): QrPollData {
+        val params = wbi.signQuery(mapOf("qrcode_key" to qrcodeKey, "source" to "main-fe-header"))
+        val url = "${BiliConstants.PASSPORT_HOST}/x/passport-login/web/qrcode/poll?$params"
+        val parsed = get<ApiResponse<QrPollData>>(url)
+        // The outer envelope is 0 even while waiting; the inner `code` carries the state.
+        return parsed.data ?: QrPollData(code = parsed.code, message = parsed.message.orEmpty())
+    }
+
+    /**
+     * Converts a successful poll response into session cookies.
+     *
+     * The `url` returned by the poll endpoint is the same one the browser is redirected to. Its
+     * query string carries `SESSDATA` / `bili_jct` / `DedeUserID` / `sid`, and because its host
+     * (`passport.biligame.com`) is not under `.bilibili.com`, `Set-Cookie` from that hop is
+     * unusable to us — extracting the parameters is the only reliable path.
+     *
+     * @return true if a usable `SESSDATA` was found and stored.
+     */
+    fun applyLoginCookies(url: String): Boolean {
+        val parsed = url.toHttpUrlOrNull() ?: return false
+        val values = LOGIN_COOKIE_KEYS.mapNotNull { name ->
+            parsed.queryParameter(name)?.takeIf { it.isNotBlank() }?.let { name to it }
+        }.toMap()
+        if (values["SESSDATA"].isNullOrBlank()) return false
+        cookieJar.putAll(values)
+        // The bili_ticket is bound to the session, so it must be re-minted after login.
+        cookieJar.remove(COOKIE_TICKET)
+        cookieJar.remove(COOKIE_TICKET_EXPIRES)
+        return true
+    }
+
+    /** `/x/web-interface/nav` — authoritative login state + profile. */
+    suspend fun navInfo(): NavData? = runCatching {
+        get<ApiResponse<NavData>>("${BiliConstants.API_HOST}/x/web-interface/nav").data
+    }.getOrNull()
+
+    /** Server-side logout (`SESSDATA` invalidation). Cookies are cleared regardless. */
+    suspend fun logout(): Boolean {
+        val csrf = cookieJar["bili_jct"] ?: return false
+        val form = FormBody.Builder().add("biliCSRF", csrf).build()
+        val request = Request.Builder()
+            .url("${BiliConstants.PASSPORT_HOST}/login/exit/v2")
+            .post(form)
+            .build()
+        return runCatching {
+            val body = client.newCall(request).await().use { it.body.string() }
+            BiliJson.decodeFromString<ApiResponse<kotlinx.serialization.json.JsonElement>>(body).code == 0
+        }.getOrDefault(false)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Danmaku
+    // ---------------------------------------------------------------------------------------
+
+    /**
+     * One 6-minute danmaku segment (`/x/v2/dm/wbi/web/seg.so`).
+     *
+     * Returns the raw protobuf bytes; decoding lives in [app.bilibilisave.core.model.DanmakuParser]
+     * so the network layer stays serialization-free.
+     */
+    suspend fun danmakuSegment(cid: Long, avid: Long, segmentIndex: Int): ByteArray {
+        val params = wbi.signQuery(
+            mapOf(
+                "type" to "1",
+                "oid" to cid.toString(),
+                "pid" to avid.toString(),
+                "segment_index" to segmentIndex.toString(),
+            ),
+        )
+        val url = "${BiliConstants.API_HOST}/x/v2/dm/wbi/web/seg.so?$params"
+        return rawGetBytes(url)
+    }
+
     /**
      * App-side recommendation feed (`app.bilibili.com/x/v2/feed/index`), signed with the legacy
      * appkey scheme. Uses an `idx` cursor instead of the web's `fresh_idx`.
@@ -260,11 +356,35 @@ class BiliApi(
         }
     }
 
+    private suspend fun rawGetBytes(url: String): ByteArray {
+        val request = Request.Builder().url(url).get().build()
+        return client.newCall(request).await().use { response ->
+            if (!response.isSuccessful) {
+                throw BiliApiException(response.code, "http ${response.code}")
+            }
+            response.body.bytes()
+        }
+    }
+
     private companion object {
         const val TICKET_HMAC_KEY = "XgwSnGZ1p"
 
         /** `reason_id` values used by the PC web "not interested" dialog. */
         const val REASON_CONTENT = 1
         const val REASON_UPLOADER = 2
+
+        const val COOKIE_TICKET = "bili_ticket"
+        const val COOKIE_TICKET_EXPIRES = "bili_ticket_expires"
+
+        /** Session cookies carried as query parameters on the QR poll redirect URL. */
+        val LOGIN_COOKIE_KEYS = listOf(
+            "SESSDATA",
+            "bili_jct",
+            "DedeUserID",
+            "DedeUserID__ckMd5",
+            "sid",
+            "buvid3",
+            "b_nut",
+        )
     }
 }

@@ -59,6 +59,7 @@ import app.bilibilisave.core.model.formatDuration
 @Composable
 fun FeedScreen(
     viewModel: FeedViewModel = viewModel(),
+    refreshKey: Int = 0,
     onItemClick: (FeedItem) -> Unit = {},
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -68,6 +69,14 @@ fun FeedScreen(
     // Coming back from settings after switching PC/App: reload with the new source.
     LaunchedEffect(Unit) {
         viewModel.refreshIfSourceChanged()
+    }
+
+    // Bumped by the parent after login/logout, because the feed is personalised.
+    LaunchedEffect(refreshKey) {
+        if (refreshKey > 0) {
+            gridState.scrollToItem(0)
+            viewModel.refresh()
+        }
     }
 
     val shouldLoadMore by remember {

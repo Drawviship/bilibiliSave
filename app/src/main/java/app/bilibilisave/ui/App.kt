@@ -23,6 +23,7 @@ import app.bilibilisave.core.model.Owner
 import app.bilibilisave.media.cache.CachedMeta
 import app.bilibilisave.ui.cache.CacheManagerScreen
 import app.bilibilisave.ui.feed.FeedScreen
+import app.bilibilisave.ui.login.LoginScreen
 import app.bilibilisave.ui.player.PlayerScreen
 import app.bilibilisave.ui.settings.SettingsScreen
 
@@ -34,6 +35,20 @@ import app.bilibilisave.ui.settings.SettingsScreen
 fun BiliSaveAppRoot() {
     var tab by remember { mutableIntStateOf(0) }
     var playing by remember { mutableStateOf<FeedItem?>(null) }
+    var loggingIn by remember { mutableStateOf(false) }
+    var feedRefreshKey by remember { mutableIntStateOf(0) }
+
+    if (loggingIn) {
+        LoginScreen(
+            onBack = { loggingIn = false },
+            onLoggedIn = {
+                loggingIn = false
+                // The feed is personalised: force a reload with the new session.
+                feedRefreshKey++
+            },
+        )
+        return
+    }
 
     val current = playing
     if (current != null) {
@@ -44,9 +59,9 @@ fun BiliSaveAppRoot() {
     Column(modifier = Modifier.fillMaxSize()) {
         Box(modifier = Modifier.weight(1f)) {
             when (tab) {
-                0 -> FeedScreen(onItemClick = { playing = it })
+                0 -> FeedScreen(refreshKey = feedRefreshKey, onItemClick = { playing = it })
                 1 -> CacheManagerScreen(onOpenVideo = { meta -> playing = meta.toFeedItem() })
-                else -> SettingsScreen()
+                else -> SettingsScreen(onOpenLogin = { loggingIn = true })
             }
         }
         NavigationBar {

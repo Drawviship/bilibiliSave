@@ -7,6 +7,7 @@ import app.bilibilisave.core.net.BiliCookieJar
 import app.bilibilisave.core.net.BiliHttp
 import app.bilibilisave.core.net.WbiSigner
 import app.bilibilisave.core.model.FeedItem
+import app.bilibilisave.data.AccountStore
 import app.bilibilisave.data.BiliApi
 import app.bilibilisave.media.cache.CacheSettings
 import app.bilibilisave.media.cache.CachedMetaStore
@@ -55,6 +56,7 @@ object ServiceLocator {
             wbiSigner = WbiSigner(httpClient)
             api = BiliApi(httpClient, wbiSigner, cookieJar)
             settings = CacheSettings.get(app)
+            AccountStore.init(app)
             VodCache.init(app, settings.quotaBytes)
             CachedMetaStore.init(app)
             WatchHistory.init(app)
@@ -79,9 +81,19 @@ object ServiceLocator {
         PrefetchScheduler.ensureScheduled(appContext)
     }
 
+    /**
+     * Signs out: invalidates the session server-side (best effort) and wipes the local session
+     * cookies. The device identity (`buvid3` / `_uuid`) is kept so the client stays consistent
+     * with what the server already knows.
+     */
+    suspend fun logout() {
+        runCatching { api.logout() }
+        cookieJar.clearSession()
+        AccountStore.clear()
+    }
+
     /** True when the active network is Wi-Fi or otherwise unmetered. */
-    fun isUnmetered(context: Context = appContext): Boolean {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    fun isUnmetered(context: Context = appContext): Boolean {        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return false
         val network = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(network) ?: return false

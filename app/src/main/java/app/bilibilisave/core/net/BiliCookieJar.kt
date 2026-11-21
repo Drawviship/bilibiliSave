@@ -73,6 +73,16 @@ class BiliCookieJar(
         persist()
     }
 
+    fun remove(name: String) {
+        if (cookies.remove(name) != null) persist()
+    }
+
+    /** Drops the session cookies but keeps the device identity (`buvid3` / `_uuid`). */
+    fun clearSession() {
+        SESSION_KEYS.forEach { cookies.remove(it) }
+        persist()
+    }
+
     fun has(name: String): Boolean = cookies.containsKey(name)
 
     /** Raw `k=v; k=v` header used by media3's data source (no CookieJar there). */
@@ -88,5 +98,16 @@ class BiliCookieJar(
 
     private companion object {
         const val KEY_SERIALIZED = "cookies_v1"
+
+        /** Cookies that only exist because someone logged in. */
+        val SESSION_KEYS = listOf(
+            "SESSDATA",
+            "bili_jct",
+            "DedeUserID",
+            "DedeUserID__ckMd5",
+            "sid",
+            "bili_ticket",
+            "bili_ticket_expires",
+        )
     }
 }

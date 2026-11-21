@@ -14,28 +14,33 @@
 | 能力 | 状态 |
 |---|---|
 | 首页推荐流（双列、翻页、封面/时长/UP/播放量） | ✅ 已接通真实接口 |
-| 登录态（Cookie 持久化，1080P+ 可用） | ✅ 已验证（Lv6 账号返回 1080P/1080P+） |
+| PC / 移动端推荐流切换（两套接口、两套游标） | ✅ 设置页切换 |
+| **扫码登录（Web 二维码，端内完成）** | ✅ 已实现 |
 | DASH 播放（音视频分离 → `MergingMediaSource`） | ✅ 真机播放正常 |
-| 推荐流自动预缓存（前 N 条整条落盘） | ✅ 已落盘 1.5GB+ / 14 条 |
+| **播放器：全屏横屏 / 手势 / 清晰度 / 倍速 / 续播** | ✅ 已实现 |
+| **弹幕（`seg.so` protobuf → Compose Canvas 渲染）** | ✅ 已实现 |
+| 推荐流自动预缓存（前 N 条整条落盘） | ✅ 已落盘 4.9GB+ / 配额 90% 自动补 |
 | 缓存元数据持久化 + 断网离线播放 | ✅ 飞行模式验证通过 |
 | 离线模式列表（断网时展示已缓存内容） | ✅ 已实现 |
 | 缓存管理页（占用统计、排序、单条删除、清空） | ✅ 删除一条实测释放 172MB |
 | 预取策略设置（开关/条数/时长上限/Wi-Fi/配额） | ✅ 生效（关掉后不再预取） |
 | 不感兴趣（本地屏蔽类似内容 + 上报 B 站） | ✅ 已实现（长按卡片） |
-| 扫码登录 UI / 弹幕 / 竖屏 Story / 搜索 / 评论 | ⏳ 待实现 |
+| 竖屏 Story 流 / 搜索 / 评论 / 动态 / 收藏历史 | ⏳ 待实现 |
 
 ## 技术栈
 
 - Kotlin 2.4.21 + Jetpack Compose（Material3），单模块 `:app`，包内分层
 - Gradle 9.9.2 / AGP 9.5.2 / compileSdk 37.2 / minSdk 26 / targetSdk 36
 - media3 1.11.1：ExoPlayer + `SimpleCache` + `CacheDataSource` + `CacheWriter`
-- OkHttp 5.5.1、kotlinx-serialization 1.13.0、Coil 3.6.3
+- OkHttp 5.5.1、kotlinx-serialization 1.13.0、Coil 3.6.3、ZXing core（本地生成登录二维码）
 - 未引入 Koin / Room（首版手工 ServiceLocator + SharedPreferences，后续替换）
+- 未引入 `protobuf-javalite` / `DanmakuFlameMaster`：弹幕 protobuf 手写解码、
+  渲染用 Compose Canvas（`DanmakuFlameMaster` 是 View 体系，且已多年未更新）
 
 ### 为什么不是 Flutter / KMP
 
-可复用的 B 站生态轮子（media3 播放、`DanmakuFlameMaster` 弹幕、bilimiao2 的接口与 gRPC 实现）
-全部是 JVM/Android。Flutter 侧的 PiliPala 已停更归档，且 media3 的磁盘缓存/预加载需要自写平台通道；
+可复用的 B 站生态轮子（media3 播放、bilimiao2 的接口与 gRPC 实现）全部是 JVM/Android。
+Flutter 侧的 PiliPala 已停更归档，且 media3 的磁盘缓存/预加载需要自写平台通道；
 单端项目引入 KMP 只增加复杂度（bilimiao2 的 "KMP" 实为 JVM-only）。
 
 ## 目录结构
@@ -43,13 +48,13 @@
 ```
 app/src/main/java/app/bilibilisave/
 ├── core/
-│   ├── model/      FeedItem、PlayInfo（FlexibleLongSerializer 兼容 "12:34" 与秒数）
+│   ├── model/      FeedItem、PlayInfo、AppFeed、LoginModels、Danmaku（含 protobuf 解码）
 │   └── net/        BiliConstants、BiliCrypto（WBI/appkey 签名）、WbiSigner、
 │                   BiliCookieJar、BiliHttp、ApiResponse
-├── data/           BiliApi（recommend / playUrl / ensureBuvid）
-├── media/cache/    VodCache（SimpleCache 单例）、Prefetcher、CachedMeta(Store)、CacheSettings
+├── data/           BiliApi（推荐 / playurl / 扫码登录 / 弹幕段）、AccountStore
+├── media/cache/    VodCache（SimpleCache 单例）、Prefetch*、CachedMeta(Store)、CacheSettings
 ├── di/             ServiceLocator
-└── ui/             theme / feed / player / cache（缓存管理）/ settings
+└── ui/             theme / feed / player / cache（缓存管理）/ settings / login
 ```
 
 ## 核心设计：推荐流自动缓存
@@ -68,10 +73,52 @@ app/src/main/java/app/bilibilisave/
 
 ## 界面
 
-- **推荐**：双列信息流，点开进入播放页，**长按卡片**标记「不感兴趣」
-- **缓存**：占用进度条、待看/已看分区（含后台待下载数）、按最近或大小排序、单条删除、
+- **推荐**：双列信息流，点开进入播放页；卡片右上角 `⋯` 或长按卡片标记「不感兴趣」
+- **缓存**：占用进度条、待看/已看完分区（含后台待下载数）、按最近或大小排序、单条删除、
   清空全部、点条目直接播放
-- **设置**：预取策略、磁盘配额、不感兴趣列表管理
+- **设置**：账号（扫码登录 / 退出）、推荐流来源、预取策略、磁盘配额、不感兴趣列表管理
+
+## 扫码登录
+
+端内完整实现，不依赖 adb 注入：
+
+1. `GET passport.bilibili.com/x/passport-login/web/qrcode/generate` 拿 `qrcode_key` + 二维码内容
+2. 用 ZXing 在本地把二维码内容画成 Bitmap（不请求任何图片接口）
+3. 每 2s 轮询 `/x/passport-login/web/qrcode/poll`，状态机为
+   `86101 未扫码 → 86090 已扫码待确认 → 0 成功` / `86038 过期`
+4. 成功后 **从 `poll.data.url` 的 query 参数里取 Cookie**，而不是靠 `Set-Cookie`：
+   这次跳转的落地域名是 `passport.biligame.com`，不在 `.bilibili.com` 下，浏览器拿不到，
+   我们也拿不到。这是很多人卡住的地方。
+5. 补 `buvid3`/`_uuid`，重新签发 `bili_ticket`，再调 `/x/web-interface/nav` 落库昵称/头像/等级
+
+退出登录会先调 `/login/exit/v2` 让服务端作废 `SESSDATA`，再清本地会话 Cookie（保留设备指纹）。
+
+## 播放器
+
+不使用 `PlayerView` 自带控制器（`useController = false`），控制层自绘，弹幕层夹在视频与控制栏之间。
+
+- **全屏**：点 `⤢` 走 `SENSOR_LANDSCAPE`，同时隐藏系统栏；返回键先退全屏再退出播放
+  （`MainActivity` 已声明 `configChanges`，旋转不重建 Activity，播放状态不丢）
+- **手势**：左半屏上下滑 = 亮度，右半屏上下滑 = 音量，横向滑 = 拖进度（中央提示气泡）；
+  单击显隐控制栏，双击暂停/继续；播放中 4.5s 自动隐藏
+- **清晰度**：`playurl` 的 `accept_quality` / `accept_description` 直接映射成菜单，
+  切换时重新取流并 seek 回原位置
+- **倍速**：0.5x – 2x，`ExoPlayer.setPlaybackSpeed`
+- **续播**：`WatchHistory` 每 5s 落一次进度，再进同一视频从断点开始；
+  但进度 ≥95% 视为看完，从头播
+- **看完才删缓存**：进度 ≥90% 才标记 `pendingDelete`，且真正删除发生在**离开播放页时**
+  （播放中删文件会打断解码器）
+
+## 弹幕
+
+- 接口 `/x/v2/dm/wbi/web/seg.so`（WBI 签名，`type=1&oid={cid}&pid={aid}&segment_index=N`），
+  按 6 分钟一段拉取，最多 4 段
+- 返回的是 protobuf，`core/model/Danmaku.kt` 里手写了 wire-format 解码器
+  （varint / length-delimited / fixed32 / fixed64），不引入 `protobuf-javalite` 与代码生成
+- 渲染用 Compose `Canvas` + `withFrameNanos` 逐帧驱动，位置直接读 `ExoPlayer.currentPosition`，
+  **seek 之后弹幕自动跟着跳**（时间轴动画做不到这一点）
+- 支持滚动弹幕（mode 1-3/6）与顶部/底部固定弹幕（5/4）；轨道用贪心装箱分配，
+  文字带 1px 黑描边保证在亮画面上可读
 
 ## 不感兴趣
 
@@ -100,8 +147,8 @@ Set-Content pkg.txt 'platforms;android-37.2'
 & "$env:ANDROID_HOME\cmdline-tools\latest\bin\sdkmanager.bat" --package_file=pkg.txt
 ```
 
-登录态：当前版本通过 `adb` 注入 `shared_prefs/bili_cookies.xml`（扫码登录 UI 尚未实现）。
-Cookie 落在 `BiliCookieJar` 的 `cookies_v1` 字段，格式为每行 `name\tvalue`。
+登录态：在 App 内「设置 → 扫码登录」用哔哩哔哩 App 扫码即可。Cookie 落在
+`BiliCookieJar` 的 `cookies_v1` 字段（`shared_prefs/bili_cookies.xml`），格式为每行 `name\tvalue`。
 
 ## 已知限制
 
@@ -110,13 +157,14 @@ Cookie 落在 `BiliCookieJar` 的 `cookies_v1` 字段，格式为每行 `name\tv
 - 预取按整条下载：B 站 DASH 是单文件 + SegmentBase，无法「只缓存前 30 秒」。
 - 单条 1080P 视频可能达到 200-500MB，20 分钟上限仍可能一条吃掉 1/6 配额。
 - 配额修改需重启 App 才生效。
-- 未做 `bili_ticket` / `gaia` 风控绕过，遇到 `-352` 明确报错而不是硬闯。
+- 弹幕只渲染滚动与顶部/底部三种，高级弹幕（JSON 定位）与 BAS 弹幕跳过。
+- 未做后台播放：App 退到后台会暂停（`MediaSessionService` 在 M7）。
+- 未做 `gaia` 风控绕过，遇到 `-352` 明确报错而不是硬闯。
 
 ## 待办（按里程碑）
 
-- M1.5 扫码登录 UI、Cookie 过期处理
-- M4 弹幕：`/x/v2/dm/wbi/web/seg.so` protobuf 解析 + `DanmakuFlameMaster` 渲染
 - M5 竖屏 Story 流：`app.bilibili.com/x/v2/feed/index/story` + `VerticalPager`
-- M3.5 预取改为 WorkManager（后台/充电/电量约束、跨进程存活）、单条体积上限
+- M3.5 预取单条体积上限、充电/电量约束
 - M6 搜索 / UP 空间 / 评论 / 动态 / 收藏历史
 - M7 画中画、后台播放（`MediaSessionService`）、投屏
+- M8 弹幕发送（`/x/v2/dm/post`，需 WBI + csrf）
