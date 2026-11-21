@@ -45,14 +45,38 @@ class FeedViewModel : ViewModel() {
 
     init {
         refresh()
-        // Coming back online reloads the feed automatically, so the offline list is not a dead end
-        // the user has to escape by killing the app.
+        // Both directions are handled here:
+        //  - online -> offline: swap the live feed for the cached list immediately, instead of
+        //    leaving a dead list of expired cover images on screen
+        //  - offline -> online: reload, so the cached list is not a dead end
         viewModelScope.launch {
-            NetworkMonitor.online.drop(1).collect { online ->
-                if (online && _state.value.error != null) {
+            NetworkMonitor.online.collect { online ->
+                if (!online) {
+                    switchToOffline()
+                } else if (_state.value.error != null) {
                     refresh()
                 }
             }
+        }
+    }
+
+    /** Shows whatever is on disk, with no network request at all. */
+    private fun switchToOffline() {
+        val cached = CachedMetaStore.all().map { it.toFeedItem() }
+        job?.cancel()
+        _state.update {
+            it.copy(
+                items = cached,
+                isLoading = false,
+                isRefreshing = false,
+                isLoadingMore = false,
+                endReached = true,
+                error = if (cached.isEmpty()) {
+                    "当前离线，还没有缓存任何视频"
+                } else {
+                    "离线模式：显示已缓存的 ${cached.size} 条内容"
+                },
+            )
         }
     }
 
@@ -68,6 +92,11 @@ class FeedViewModel : ViewModel() {
     }
 
     fun refresh() {
+        // Offline: don't start a request that will sit in the call timeout, just show the cache.
+        if (!NetworkMonitor.online.value) {
+            switchToOffline()
+            return
+        }
         job?.cancel()
         _state.update {
             it.copy(

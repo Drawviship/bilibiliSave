@@ -39,6 +39,7 @@ object NetworkMonitor {
     private const val PROBE_TIMEOUT_MS = 2500
     private const val PROBE_URL = "https://api.bilibili.com/x/frontend/finger/spi"
     private const val PROBE_CONFIRMATIONS = 2
+    private const val WATCH_INTERVAL_MS = 10_000L
 
     private val _online = MutableStateFlow(true)
     val online: StateFlow<Boolean> = _online.asStateFlow()
@@ -53,6 +54,9 @@ object NetworkMonitor {
 
     @Volatile
     private var pollJob: Job? = null
+
+    @Volatile
+    private var watchJob: Job? = null
 
     fun init(context: Context) {
         if (registered) return
@@ -130,6 +134,28 @@ object NetworkMonitor {
         if (!_online.value) {
             update(true, "request succeeded")
         }
+    }
+
+    /**
+     * Foreground watch: a real probe every [WATCH_INTERVAL_MS].
+     *
+     * Without it, going offline while sitting on a loaded list is invisible: no request is in
+     * flight, nothing fails, and `online` never flips — so the feed never switches to its cached
+     * copy. Only runs while a UI is on screen ([stopWatch] on `ON_STOP`).
+     */
+    fun startWatch() {
+        if (watchJob?.isActive == true) return
+        watchJob = scope.launch {
+            while (isActive) {
+                delay(WATCH_INTERVAL_MS)
+                update(probeReal(), "watch")
+            }
+        }
+    }
+
+    fun stopWatch() {
+        watchJob?.cancel()
+        watchJob = null
     }
 
     /** Re-probes the current state; safe to call from `ON_START` / `ON_RESUME`. */

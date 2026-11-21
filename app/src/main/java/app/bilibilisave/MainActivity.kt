@@ -21,8 +21,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        // A process that was in the background can miss connectivity callbacks entirely; probe
-        // once whenever the UI comes back.
+        // A process that was in the background can miss connectivity callbacks entirely.
         NetworkMonitor.refresh(this)
+        NetworkMonitor.startWatch()
+    }
+
+    override fun onStop() {
+        NetworkMonitor.stopWatch()
+        super.onStop()
     }
 }
