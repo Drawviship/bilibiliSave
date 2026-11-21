@@ -36,6 +36,9 @@ private const val SCROLL_AREA_RATIO = 0.72f
 
 private const val LANE_SPACING_RATIO = 1.5f
 
+/** Fraction of the player height left free at the top (keeps comments off the control bar). */
+private const val TOP_INSET_RATIO = 0.07f
+
 /**
  * Danmaku renderer.
  *
@@ -78,6 +81,9 @@ fun DanmakuOverlay(
         }
 
         val now = positionMs
+        // Keep the first lane clear of the top control bar, the same way Bilibili offsets its
+        // own danmaku layer instead of drawing at y = 0.
+        val topInsetPx = heightPx * TOP_INSET_RATIO
         Canvas(modifier = Modifier.fillMaxSize()) {
             for (entry in prepared) {
                 val elapsed = now - entry.elem.progressMs
@@ -88,7 +94,7 @@ fun DanmakuOverlay(
                     val layout = measure(measurer, entry.elem, entry.textSizeSp)
                     val x = (widthPx - layout.size.width) / 2f
                     val y = if (entry.elem.isTop) {
-                        entry.lane * entry.laneHeightPx
+                        topInsetPx + entry.lane * entry.laneHeightPx
                     } else {
                         heightPx - (entry.lane + 1) * entry.laneHeightPx
                     }
@@ -99,7 +105,7 @@ fun DanmakuOverlay(
                     val travel = widthPx + layout.size.width
                     val progress = elapsed.toFloat() / SCROLL_DURATION_MS
                     val x = widthPx - progress * travel
-                    val y = entry.lane * entry.laneHeightPx
+                    val y = topInsetPx + entry.lane * entry.laneHeightPx
                     if (x + layout.size.width < 0f) continue
                     drawComment(layout, x, y)
                 }

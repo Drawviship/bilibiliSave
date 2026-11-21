@@ -2,6 +2,7 @@ package app.bilibilisave.ui.player
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,12 +14,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -29,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -123,6 +125,9 @@ fun PlayerBottomBar(
                     listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f)),
                 ),
             )
+            // Swallow taps on the bar's empty areas so they cannot fall through to the gesture
+            // surface underneath and be mistaken for a double-tap (play/pause).
+            .pointerInput(Unit) { detectTapGestures(onTap = {}) }
             .padding(horizontal = 10.dp, vertical = 6.dp),
     ) {
         val safeDuration = durationMs.coerceAtLeast(1L)
@@ -228,28 +233,19 @@ private fun SpeedMenu(current: Float, onSelect: (Float) -> Unit) {
             modifier = Modifier
                 .clip(RoundedCornerShape(6.dp))
                 .clickable { expanded = true }
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                .padding(horizontal = 10.dp, vertical = 8.dp),
         )
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            SPEED_OPTIONS.forEach { option ->
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            text = if (option == 1f) "正常" else "${trimSpeed(option)}x",
-                            fontSize = 13.sp,
-                            color = if (option == current) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
-                            },
-                        )
-                    },
-                    onClick = {
-                        expanded = false
-                        onSelect(option)
-                    },
-                )
-            }
+        if (expanded) {
+            ChoiceDialog(
+                title = "播放速度",
+                options = SPEED_OPTIONS.map { if (it == 1f) "正常" else "${trimSpeed(it)}x" },
+                selectedIndex = SPEED_OPTIONS.indexOf(current).coerceAtLeast(0),
+                onDismiss = { expanded = false },
+                onSelect = { index ->
+                    expanded = false
+                    onSelect(SPEED_OPTIONS[index])
+                },
+            )
         }
     }
 }
@@ -271,30 +267,73 @@ private fun QualityMenu(
             modifier = Modifier
                 .clip(RoundedCornerShape(6.dp))
                 .clickable(enabled = options.isNotEmpty()) { expanded = true }
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                .padding(horizontal = 10.dp, vertical = 8.dp),
         )
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            options.forEachIndexed { index, option ->
-                DropdownMenuItem(
-                    text = {
+        if (expanded) {
+            ChoiceDialog(
+                title = "清晰度",
+                options = options,
+                selectedIndex = selectedIndex,
+                onDismiss = { expanded = false },
+                onSelect = { index ->
+                    expanded = false
+                    onSelect(index)
+                },
+            )
+        }
+    }
+}
+
+/**
+ * A plain list dialog rather than a `DropdownMenu`.
+ *
+ * The anchored dropdown is fiddly inside a fullscreen video surface (it has to find a window
+ * token, and any control-bar auto-hide removes the anchor mid-interaction). A dialog is stable,
+ * has a large hit area, and matches what Bilibili's own player shows.
+ */
+@Composable
+private fun ChoiceDialog(
+    title: String,
+    options: List<String>,
+    selectedIndex: Int,
+    onDismiss: () -> Unit,
+    onSelect: (Int) -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title, fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+        text = {
+            Column {
+                options.forEachIndexed { index, option ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onSelect(index) }
+                            .padding(vertical = 10.dp, horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text(
                             text = option,
-                            fontSize = 13.sp,
+                            fontSize = 14.sp,
                             color = if (index == selectedIndex) {
                                 MaterialTheme.colorScheme.primary
                             } else {
                                 MaterialTheme.colorScheme.onSurface
                             },
+                            modifier = Modifier.weight(1f),
                         )
-                    },
-                    onClick = {
-                        expanded = false
-                        onSelect(index)
-                    },
-                )
+                        if (index == selectedIndex) {
+                            Text("✓", color = MaterialTheme.colorScheme.primary, fontSize = 14.sp)
+                        }
+                    }
+                }
             }
-        }
-    }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
 }
 
 /** Center hint used by the brightness/volume/seek gestures. */
