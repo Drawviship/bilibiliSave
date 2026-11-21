@@ -237,13 +237,19 @@ class BiliApi(
     /**
      * Polls the QR login status. The caller loops on this until [QrPollData.code] is
      * [QrPollData.SUCCESS], [QrPollData.EXPIRED] or an error.
+     *
+     * Deliberately *not* WBI-signed: this is a plain passport endpoint (the browser calls it
+     * with just `qrcode_key`), and adding `wts`/`w_rid` only introduces a second failure mode
+     * (a failed mixin-key fetch) to a flow that must not break.
      */
     suspend fun qrPoll(qrcodeKey: String): QrPollData {
-        val params = wbi.signQuery(mapOf("qrcode_key" to qrcodeKey, "source" to "main-fe-header"))
-        val url = "${BiliConstants.PASSPORT_HOST}/x/passport-login/web/qrcode/poll?$params"
+        val url = "${BiliConstants.PASSPORT_HOST}/x/passport-login/web/qrcode/poll" +
+            "?qrcode_key=$qrcodeKey&source=main-fe-header"
         val parsed = get<ApiResponse<QrPollData>>(url)
-        // The outer envelope is 0 even while waiting; the inner `code` carries the state.
-        return parsed.data ?: QrPollData(code = parsed.code, message = parsed.message.orEmpty())
+        return parsed.data ?: QrPollData(
+            code = if (parsed.code != 0) parsed.code else -1,
+            message = parsed.message.orEmpty(),
+        )
     }
 
     /**
@@ -256,23 +262,50 @@ class BiliApi(
      *
      * @return true if a usable `SESSDATA` was found and stored.
      */
+    /**
+     * Extracts session cookies from the poll redirect URL, and drops the now-stale ticket.
+     *
+     * This is a *supplement*, not the primary path: the poll response itself also carries
+     * `Set-Cookie`, which OkHttp's cookie jar stores automatically. Newer server versions return
+     * a `crossDomain` URL that no longer repeats `SESSDATA` in its query string, so a `false`
+     * here does not mean the login failed — [navInfo] is the authority.
+     *
+     * @return true if a usable `SESSDATA` was found in the URL and stored.
+     */
     fun applyLoginCookies(url: String): Boolean {
+        // The bili_ticket is bound to the session, so it must be re-minted after login.
+        cookieJar.remove(COOKIE_TICKET)
+        cookieJar.remove(COOKIE_TICKET_EXPIRES)
         val parsed = url.toHttpUrlOrNull() ?: return false
         val values = LOGIN_COOKIE_KEYS.mapNotNull { name ->
             parsed.queryParameter(name)?.takeIf { it.isNotBlank() }?.let { name to it }
         }.toMap()
         if (values["SESSDATA"].isNullOrBlank()) return false
         cookieJar.putAll(values)
-        // The bili_ticket is bound to the session, so it must be re-minted after login.
-        cookieJar.remove(COOKIE_TICKET)
-        cookieJar.remove(COOKIE_TICKET_EXPIRES)
         return true
     }
 
-    /** `/x/web-interface/nav` — authoritative login state + profile. */
-    suspend fun navInfo(): NavData? = runCatching {
-        get<ApiResponse<NavData>>("${BiliConstants.API_HOST}/x/web-interface/nav").data
-    }.getOrNull()
+    /**
+     * `/x/web-interface/nav` — authoritative login state + profile.
+     *
+     * Returns null on transport failure, but a *deserialization* failure is logged loudly: it is
+     * indistinguishable from "not logged in" to the caller, and has silently broken login before.
+     */
+    suspend fun navInfo(): NavData? {
+        val body = runCatching {
+            rawGet("${BiliConstants.API_HOST}/x/web-interface/nav")
+        }.onFailure { android.util.Log.w(NAV_TAG, "nav request failed", it) }.getOrNull()
+            ?: return null
+        return runCatching {
+            val parsed = BiliJson.decodeFromString<ApiResponse<NavData>>(body)
+            if (parsed.code != 0) {
+                android.util.Log.w(NAV_TAG, "nav code=${parsed.code} msg=${parsed.message}")
+            }
+            parsed.data
+        }.onFailure {
+            android.util.Log.w(NAV_TAG, "nav parse failed: ${body.take(400)}", it)
+        }.getOrNull()
+    }
 
     /** Server-side logout (`SESSDATA` invalidation). Cookies are cleared regardless. */
     suspend fun logout(): Boolean {
@@ -375,6 +408,8 @@ class BiliApi(
 
         const val COOKIE_TICKET = "bili_ticket"
         const val COOKIE_TICKET_EXPIRES = "bili_ticket_expires"
+
+        const val NAV_TAG = "BiliNav"
 
         /** Session cookies carried as query parameters on the QR poll redirect URL. */
         val LOGIN_COOKIE_KEYS = listOf(

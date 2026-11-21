@@ -42,7 +42,8 @@ data class NavData(
     val face: String = "",
     @SerialName("level_info") val levelInfo: LevelInfo? = null,
     @SerialName("vipStatus") val vipStatus: Int = 0,
-    @SerialName("money") val money: Long = 0,
+    /** B-coin balance — a *float* (`1097.6`). Typing it as Long breaks the whole response. */
+    @SerialName("money") val money: Double = 0.0,
 ) {
     val level: Int get() = levelInfo?.currentLevel ?: 0
     val faceUrl: String? get() = face.takeIf { it.isNotBlank() }?.let(::normalizeImageUrl)
@@ -53,7 +54,12 @@ data class LevelInfo(
     @SerialName("current_level") val currentLevel: Int = 0,
     @SerialName("current_min") val currentMin: Long = 0,
     @SerialName("current_exp") val currentExp: Long = 0,
-    @SerialName("next_exp") val nextExp: Long = 0,
+    /**
+     * Deliberately a `String`: for Lv6 accounts Bilibili returns `"--"` here, and a numeric
+     * field would make the whole `nav` response fail to deserialize (which then looks exactly
+     * like "login did not work").
+     */
+    @SerialName("next_exp") val nextExp: String = "",
 )
 
 /** Locally persisted snapshot of the signed-in account. */

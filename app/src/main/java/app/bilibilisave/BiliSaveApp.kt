@@ -14,6 +14,9 @@ class BiliSaveApp : Application(), SingletonImageLoader.Factory {
         super.onCreate()
         ServiceLocator.init(this)
         ServiceLocator.ensureBackgroundFill()
+        // The cookie jar may already hold a valid session; refresh the profile/level in the
+        // background so the settings screen shows the account instead of "未登录".
+        ServiceLocator.refreshAccount()
     }
 
     override fun newImageLoader(context: PlatformContext): ImageLoader =

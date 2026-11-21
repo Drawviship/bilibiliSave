@@ -325,13 +325,17 @@ fun PlayerScreen(
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     val fullscreenActive = isFullscreen
 
-    Column(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+    ) {
         Box(
             modifier = if (fullscreenActive) {
                 Modifier.fillMaxSize()
             } else {
                 Modifier.fillMaxWidth().aspectRatio(16f / 9f)
-            },
+            }.background(Color.Black),
         ) {
             AndroidView(
                 factory = { ctx ->

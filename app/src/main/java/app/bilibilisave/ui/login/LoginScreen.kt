@@ -1,6 +1,7 @@
 package app.bilibilisave.ui.login
 
 import android.graphics.Bitmap
+import android.util.Log
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -59,6 +60,11 @@ import kotlinx.coroutines.withContext
 
 private const val POLL_INTERVAL_MS = 2000L
 
+/** Consecutive poll failures tolerated before the screen reports an error. */
+private const val MAX_POLL_FAILURES = 3
+
+private const val TAG = "BiliLogin"
+
 /**
  * Web QR-code login.
  *
@@ -97,30 +103,57 @@ fun LoginScreen(
         }
         phase = QrLoginPhase.WAITING
 
+        var failures = 0
         while (true) {
             delay(POLL_INTERVAL_MS)
             val poll = runCatching { api.qrPoll(generated.qrcodeKey) }.getOrElse { error ->
-                // Transient network hiccup: keep polling rather than killing the QR code.
+                // A single network hiccup must not kill the QR code, but a persistent failure
+                // has to surface instead of waiting forever.
+                Log.w(TAG, "poll failed", error)
+                failures++
                 detail = error.message.orEmpty()
+                if (failures >= MAX_POLL_FAILURES) {
+                    phase = QrLoginPhase.ERROR
+                    detail = "轮询登录状态失败：${error.message ?: "网络异常"}"
+                    return@LaunchedEffect
+                }
                 null
             } ?: continue
+
+            failures = 0
+            Log.i(TAG, "poll code=${poll.code} msg=${poll.message} urlLen=${poll.url.length}")
 
             when (poll.code) {
                 QrPollData.SUCCESS -> {
                     // Cookies arrive as query parameters on the redirect URL; `saveFromResponse`
-                    // cannot help because that hop is on `passport.biligame.com`.
-                    val applied = api.applyLoginCookies(poll.url) ||
-                        ServiceLocator.cookieJar.has("SESSDATA")
-                    if (!applied) {
-                        phase = QrLoginPhase.ERROR
-                        detail = "登录成功但未能获取 Cookie"
-                        return@LaunchedEffect
-                    }
+                    // cannot help because that hop is on `passport.biligame.com`. `nav` is the
+                    // authoritative check, so a bare "we stored something" is not enough.
+                    val applied = api.applyLoginCookies(poll.url)
                     api.ensureAuth()
-                    api.navInfo()?.let(AccountStore::updateFromNav)
-                    phase = QrLoginPhase.SUCCESS
-                    detail = AccountStore.current.uname
-                    onLoggedIn()
+                    var nav = api.navInfo()
+                    if (nav?.isLogin != true) {
+                        // The session cookie may land a beat after the poll reports success.
+                        delay(900)
+                        nav = api.navInfo()
+                    }
+                    if (nav?.isLogin == true) {
+                        AccountStore.updateFromNav(nav)
+                        phase = QrLoginPhase.SUCCESS
+                        detail = nav.uname
+                        onLoggedIn()
+                    } else {
+                        phase = QrLoginPhase.ERROR
+                        detail = if (applied) {
+                            "已拿到 Cookie，但服务器未确认登录，请重试"
+                        } else {
+                            "未能获取登录 Cookie"
+                        }
+                        Log.w(
+                            TAG,
+                            "login not confirmed: applied=$applied navLogin=${nav?.isLogin} " +
+                                "cookies=${ServiceLocator.cookieJar.snapshot().keys}",
+                        )
+                    }
                     return@LaunchedEffect
                 }
 
@@ -135,7 +168,10 @@ fun LoginScreen(
                     return@LaunchedEffect
                 }
 
-                QrPollData.NOT_SCANNED -> Unit
+                QrPollData.NOT_SCANNED -> {
+                    phase = QrLoginPhase.WAITING
+                    detail = ""
+                }
 
                 else -> {
                     phase = QrLoginPhase.ERROR

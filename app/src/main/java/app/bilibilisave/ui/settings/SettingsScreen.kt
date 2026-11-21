@@ -146,7 +146,7 @@ fun SettingsScreen(onOpenLogin: () -> Unit = {}) {
 
             SwitchRow(
                 title = "看完自动删除缓存",
-                subtitle = "视频看过后立即释放磁盘；关闭则移到「已看」，手动清理",
+                subtitle = "播放到 90% 才视为看完，离开播放页时释放磁盘；关闭则移到「已看完」，手动清理",
                 checked = deleteAfterWatch,
                 onCheckedChange = {
                     deleteAfterWatch = it

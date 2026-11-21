@@ -16,6 +16,10 @@ import app.bilibilisave.media.cache.PrefetchQueue
 import app.bilibilisave.media.cache.PrefetchScheduler
 import app.bilibilisave.media.cache.VodCache
 import app.bilibilisave.media.cache.WatchHistory
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 
 /**
@@ -79,6 +83,21 @@ object ServiceLocator {
     fun ensureBackgroundFill() {
         if (!initialized) return
         PrefetchScheduler.ensureScheduled(appContext)
+    }
+
+    /**
+     * Re-validates the stored session against `/x/web-interface/nav` in the background.
+     *
+     * The cookie jar — not the cached [app.bilibilisave.core.model.Account] — is the source of
+     * truth, so this runs on every cold start: it fills in the profile after a restored session
+     * and clears a session the server has already rejected.
+     */
+    fun refreshAccount() {
+        if (!initialized) return
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            val nav = runCatching { api.navInfo() }.getOrNull() ?: return@launch
+            AccountStore.updateFromNav(nav)
+        }
     }
 
     /**
