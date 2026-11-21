@@ -26,7 +26,15 @@ object CommentStore {
     @Volatile
     private var dir: File? = null
 
-    fun init(context: Context) {
+    /**
+     * Hard cap for this directory. `0` disables comment caching. Set from [CacheSettings] so the
+     * video quota and the comment quota stay independent knobs in the UI.
+     */
+    @Volatile
+    var quotaBytes: Long = 50L * 1024 * 1024
+
+    fun init(context: Context, quotaBytes: Long = this.quotaBytes) {
+        this.quotaBytes = quotaBytes
         if (dir != null) return
         synchronized(this) {
             if (dir != null) return
@@ -35,6 +43,9 @@ object CommentStore {
             dir = root
         }
     }
+
+    /** True when caching is enabled by the quota setting. */
+    private fun enabled(): Boolean = dir != null && quotaBytes > 0
 
     fun isInitialized(): Boolean = dir != null
 
@@ -127,10 +138,32 @@ object CommentStore {
 
     private fun writeFile(file: File?, page: Page) {
         if (file == null) return
+        if (!enabled()) return
         runCatching {
             file.parentFile?.mkdirs()
             file.writeText(BiliJson.encodeToString(Page.serializer(), page))
         }.onFailure { Log.w(TAG, "write failed ${file.name}", it) }
+        trimToQuota()
+    }
+
+    /**
+     * Evicts the oldest files until the directory fits in [quotaBytes].
+     *
+     * Ordering by modification time approximates LRU: a page that was just written (or re-read
+     * and refreshed) has the newest stamp. Runs after every write, so the directory never grows
+     * past the cap by more than one file.
+     */
+    private fun trimToQuota() {
+        val root = dir ?: return
+        runCatching {
+            val files = root.listFiles()?.sortedBy { it.lastModified() } ?: return
+            var total = files.sumOf { it.length() }
+            for (file in files) {
+                if (total <= quotaBytes) break
+                val size = file.length()
+                if (file.delete()) total -= size
+            }
+        }
     }
 
     private fun now(): Long = System.currentTimeMillis()

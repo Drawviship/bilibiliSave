@@ -40,6 +40,14 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import app.bilibilisave.core.net.NetworkMonitor
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.unit.lerp
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -109,6 +117,7 @@ private const val MAX_DANMAKU_SEGMENTS = 4
 fun PlayerScreen(
     video: FeedItem,
     onBack: () -> Unit,
+    onOpenSpace: (mid: Long, name: String, face: String?) -> Unit = { _, _, _ -> },
 ) {
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
@@ -171,10 +180,24 @@ fun PlayerScreen(
     var threadReplies by remember { mutableStateOf<List<Comment>>(emptyList()) }
     var threadLoading by remember { mutableStateOf(false) }
 
+    // Shared with the pager so the tab strip and a horizontal swipe stay in sync, and with the
+    // stage-collapse logic below.
+    val commentListState = rememberLazyListState()
+
     val videoKey = video.videoKey
     // Comments are addressed by aid; feed items carry it for the App source, and for BV-only
     // items it arrives with the detail payload.
     val commentOid = remember(detail, video.id) { detail?.aid?.takeIf { it > 0 } ?: video.id }
+
+    // Coming back online re-runs whatever could not load offline (简介, comments) without the
+    // user having to leave and re-enter the screen.
+    val online by NetworkMonitor.online.collectAsState()
+    var reloadKey by remember { mutableIntStateOf(0) }
+    var lastOnline by remember { mutableStateOf(online) }
+    LaunchedEffect(online) {
+        if (online && !lastOnline) reloadKey++
+        lastOnline = online
+    }
 
     // The player draws edge-to-edge, so the status bar and the punch-hole camera sit on top of
     // the window. The layout reserves a matching black strip above the video instead of drawing
@@ -450,7 +473,7 @@ fun PlayerScreen(
     }
 
     // Description: cached copy first so an offline video still shows its 简介, then refreshed.
-    LaunchedEffect(videoKey) {
+    LaunchedEffect(videoKey, reloadKey) {
         detailLoading = true
         withContext(Dispatchers.IO) { CommentStore.readDetail(videoKey) }?.let { cached ->
             detail = cached
@@ -467,7 +490,7 @@ fun PlayerScreen(
     }
 
     // Comments: cached page 1 immediately, then the network replaces it; more pages on demand.
-    LaunchedEffect(videoKey, commentOid) {
+    LaunchedEffect(videoKey, commentOid, reloadKey) {
         val oid = commentOid
         if (oid <= 0) {
             commentsLoading = false
@@ -555,6 +578,19 @@ fun PlayerScreen(
     // --- layout --------------------------------------------------------------------------
     val fullscreenActive = isFullscreen
 
+    // Scrolling the comment list pulls the video stage down to a 16:9 footprint, which is what
+    // Bilibili does on vertical uploads: reading comments and watching at the same time.
+    val stageCollapse by remember(commentListState) {
+        derivedStateOf {
+            if (selectedTab != PlayerTab.COMMENTS) return@derivedStateOf 0f
+            if (commentListState.firstVisibleItemIndex > 0) {
+                1f
+            } else {
+                (commentListState.firstVisibleItemScrollOffset / 260f).coerceIn(0f, 1f)
+            }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -579,10 +615,16 @@ fun PlayerScreen(
         ) {
             // Vertical uploads get a vertical stage instead of a letterboxed 16:9 one, capped so
             // the panes below still fit. Horizontal uploads stay on 16:9.
-            val stageHeight = when {
+            val fullHeight = when {
                 fullscreenActive -> maxHeight
                 isVerticalVideo -> (maxWidth / videoAspect).coerceAtMost(maxHeight * 0.62f)
                 else -> maxWidth / (16f / 9f)
+            }
+            val compactHeight = (maxWidth / (16f / 9f)).coerceAtMost(maxHeight * 0.62f)
+            val stageHeight = if (!fullscreenActive && isVerticalVideo) {
+                lerp(fullHeight, compactHeight, stageCollapse)
+            } else {
+                fullHeight
             }
             Box(modifier = Modifier.fillMaxWidth().height(stageHeight)) {
             AndroidView(
@@ -779,8 +821,24 @@ fun PlayerScreen(
             )
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
 
-            Box(modifier = Modifier.weight(1f)) {
-                when (selectedTab) {
+            val pagerState = rememberPagerState(pageCount = { PlayerTab.entries.size })
+            // Two-way sync: tapping a tab scrolls the pager, swiping the pager selects the tab.
+            LaunchedEffect(selectedTab) {
+                val target = selectedTab.ordinal
+                if (pagerState.currentPage != target) pagerState.animateScrollToPage(target)
+            }
+            LaunchedEffect(pagerState) {
+                snapshotFlow { pagerState.currentPage }.collect { page ->
+                    val tab = PlayerTab.entries.getOrNull(page) ?: return@collect
+                    if (tab != selectedTab) selectedTab = tab
+                }
+            }
+
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier.weight(1f),
+            ) { page ->
+                when (PlayerTab.entries.getOrNull(page) ?: PlayerTab.INTRO) {
                     PlayerTab.INTRO -> IntroPane(
                         video = video,
                         detail = detail,
@@ -789,9 +847,11 @@ fun PlayerScreen(
                         danmakuFromCache = danmakuFromCache,
                         playingFromCache = playingFromCache,
                         errorText = errorText,
+                        onOpenSpace = onOpenSpace,
                     )
 
                     PlayerTab.COMMENTS -> CommentPane(
+                        listState = commentListState,
                         comments = comments,
                         total = commentTotal,
                         loading = commentsLoading,

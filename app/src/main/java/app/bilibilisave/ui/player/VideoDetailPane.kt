@@ -14,8 +14,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -23,6 +23,11 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import coil3.request.CachePolicy
+import coil3.request.ImageRequest
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -33,6 +38,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.bilibilisave.core.model.Comment
@@ -123,6 +129,7 @@ fun IntroPane(
     playingFromCache: Boolean,
     errorText: String?,
     modifier: Modifier = Modifier,
+    onOpenSpace: (mid: Long, name: String, face: String?) -> Unit = { _, _, _ -> },
 ) {
     Column(
         modifier = modifier
@@ -141,10 +148,18 @@ fun IntroPane(
             modifier = Modifier.padding(top = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            val upName = detail?.owner?.name ?: video.owner?.name.orEmpty()
+            val upMid = detail?.owner?.mid?.takeIf { it > 0 } ?: video.owner?.mid ?: 0L
+            val upFace = detail?.owner?.face ?: video.owner?.face
             Text(
-                text = detail?.owner?.name ?: video.owner?.name.orEmpty(),
+                text = upName,
                 color = MaterialTheme.colorScheme.primary,
                 fontSize = 12.sp,
+                modifier = if (upMid > 0) {
+                    Modifier.clickable { onOpenSpace(upMid, upName, upFace) }
+                } else {
+                    Modifier
+                },
             )
             val views = detail?.stat?.view ?: video.stat?.view ?: 0
             if (views > 0) {
@@ -224,6 +239,7 @@ fun IntroPane(
  */
 @Composable
 fun CommentPane(
+    listState: LazyListState,
     comments: List<Comment>,
     total: Int,
     loading: Boolean,
@@ -264,7 +280,6 @@ fun CommentPane(
         return
     }
 
-    val listState = rememberLazyListState()
     val shouldLoadMore by remember {
         derivedStateOf {
             val last = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
@@ -350,17 +365,19 @@ private fun CommentRow(
     threadLoading: Boolean,
     onOpenThread: () -> Unit,
 ) {
+    // Avatars are not cached on disk (they are pure decoration and would bloat the comment
+    // cache), so offline they simply fail. When that happens the slot is removed entirely
+    // instead of leaving an empty grey circle behind.
+    var avatarFailed by remember(comment.rpid) { mutableStateOf(false) }
     Row(modifier = Modifier.padding(vertical = 8.dp)) {
-        AsyncImage(
-            model = comment.authorAvatar,
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .size(32.dp)
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.surfaceVariant),
-        )
-        Column(modifier = Modifier.padding(start = 10.dp)) {
+        if (!avatarFailed) {
+            CommentAvatar(
+                url = comment.authorAvatar,
+                size = 32.dp,
+                onFail = { avatarFailed = true },
+            )
+        }
+        Column(modifier = Modifier.padding(start = if (avatarFailed) 0.dp else 10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = comment.authorName,
@@ -444,6 +461,7 @@ private fun CommentRow(
 
 @Composable
 private fun ThreadReplyRow(reply: Comment) {
+    var avatarFailed by remember(reply.rpid) { mutableStateOf(false) }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -454,16 +472,14 @@ private fun ThreadReplyRow(reply: Comment) {
             )
             .padding(8.dp),
     ) {
-        AsyncImage(
-            model = reply.authorAvatar,
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .size(20.dp)
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.surfaceVariant),
-        )
-        Column(modifier = Modifier.padding(start = 8.dp)) {
+        if (!avatarFailed) {
+            CommentAvatar(
+                url = reply.authorAvatar,
+                size = 20.dp,
+                onFail = { avatarFailed = true },
+            )
+        }
+        Column(modifier = Modifier.padding(start = if (avatarFailed) 0.dp else 8.dp)) {
             Text(
                 text = reply.authorName,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -488,9 +504,37 @@ private fun ThreadReplyRow(reply: Comment) {
     }
 }
 
+/**
+ * Comment avatar.
+ *
+ * Disk caching is disabled on purpose: avatars are pure decoration and caching them would dwarf
+ * the comment text itself. [onFail] lets the caller drop the slot, so an offline thread does not
+ * render a column of empty grey circles.
+ */
 @Composable
-fun StatChip(text: String) {
-    Text(
+private fun CommentAvatar(url: String?, size: Dp, onFail: () -> Unit) {
+    if (url.isNullOrBlank()) {
+        androidx.compose.runtime.LaunchedEffect(Unit) { onFail() }
+        return
+    }
+    val context = LocalContext.current
+    AsyncImage(
+        model = ImageRequest.Builder(context)
+            .data(url)
+            .diskCachePolicy(CachePolicy.DISABLED)
+            .build(),
+        contentDescription = null,
+        contentScale = ContentScale.Crop,
+        modifier = Modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.surfaceVariant),
+        onError = { onFail() },
+    )
+}
+
+@Composable
+fun StatChip(text: String) {    Text(
         text = text,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         fontSize = 10.sp,

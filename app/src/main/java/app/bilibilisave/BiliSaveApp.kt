@@ -1,6 +1,7 @@
 package app.bilibilisave
 
 import android.app.Application
+import app.bilibilisave.core.net.NetworkMonitor
 import app.bilibilisave.di.ServiceLocator
 import coil3.ImageLoader
 import coil3.PlatformContext
@@ -13,6 +14,7 @@ class BiliSaveApp : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
         super.onCreate()
         ServiceLocator.init(this)
+        NetworkMonitor.init(this)
         ServiceLocator.ensureBackgroundFill()
         // The cookie jar may already hold a valid session; refresh the profile/level in the
         // background so the settings screen shows the account instead of "未登录".

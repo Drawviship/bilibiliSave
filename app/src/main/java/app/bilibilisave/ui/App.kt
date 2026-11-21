@@ -25,6 +25,8 @@ import app.bilibilisave.ui.cache.CacheManagerScreen
 import app.bilibilisave.ui.feed.FeedScreen
 import app.bilibilisave.ui.login.LoginScreen
 import app.bilibilisave.ui.player.PlayerScreen
+import app.bilibilisave.ui.space.SpaceScreen
+import app.bilibilisave.ui.space.toFeedItem
 import app.bilibilisave.ui.settings.SettingsScreen
 
 /**
@@ -37,6 +39,8 @@ fun BiliSaveAppRoot() {
     var playing by remember { mutableStateOf<FeedItem?>(null) }
     var loggingIn by remember { mutableStateOf(false) }
     var feedRefreshKey by remember { mutableIntStateOf(0) }
+    // Uploader space. Kept separate from `playing` so backing out of the player returns here.
+    var spaceTarget by remember { mutableStateOf<SpaceTarget?>(null) }
 
     if (loggingIn) {
         LoginScreen(
@@ -50,9 +54,32 @@ fun BiliSaveAppRoot() {
         return
     }
 
+    // The space sits on top of the player: tapping the uploader name from a video opens it, and
+    // backing out returns to that video. Opening a video from the space replaces it.
+    val space = spaceTarget
+    if (space != null) {
+        SpaceScreen(
+            mid = space.mid,
+            name = space.name,
+            faceUrl = space.face,
+            onBack = { spaceTarget = null },
+            onOpenVideo = { video ->
+                spaceTarget = null
+                playing = video.toFeedItem()
+            },
+        )
+        return
+    }
+
     val current = playing
     if (current != null) {
-        PlayerScreen(video = current, onBack = { playing = null })
+        PlayerScreen(
+            video = current,
+            onBack = { playing = null },
+            onOpenSpace = { mid, name, face ->
+                if (mid > 0) spaceTarget = SpaceTarget(mid, name, face)
+            },
+        )
         return
     }
 
@@ -82,6 +109,8 @@ fun BiliSaveAppRoot() {
         }
     }
 }
+
+private data class SpaceTarget(val mid: Long, val name: String, val face: String?)
 
 private fun CachedMeta.toFeedItem(): FeedItem {
     // Cache keys are `videoKey`, i.e. `BV...` or `av<aid>`. Recovering the aid matters because

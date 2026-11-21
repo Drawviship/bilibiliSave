@@ -9,6 +9,9 @@ import app.bilibilisave.core.model.NavData
 import app.bilibilisave.core.model.PlayInfo
 import app.bilibilisave.core.model.QrGenerateData
 import app.bilibilisave.core.model.QrPollData
+import app.bilibilisave.core.model.SpaceArchiveData
+import app.bilibilisave.core.model.SpaceStat
+import app.bilibilisave.core.model.SpaceVideo
 import app.bilibilisave.core.model.VideoDetail
 import app.bilibilisave.core.net.ApiResponse
 import app.bilibilisave.core.net.BiliApiException
@@ -428,6 +431,35 @@ class BiliApi(
             page = page,
         )
     }
+
+    /** An uploader's video list (`/x/space/wbi/arc/search`). */
+    suspend fun spaceVideos(mid: Long, page: Int = 1, pageSize: Int = 25): List<SpaceVideo> {
+        val params = mapOf(
+            "mid" to mid.toString(),
+            "ps" to pageSize.toString(),
+            "pn" to page.toString(),
+            "order" to "pubdate",
+            "platform" to "web",
+            "web_location" to "1550101",
+        )
+        val query = wbi.signQuery(params)
+        val url = "${BiliConstants.API_HOST}/x/space/wbi/arc/search?$query"
+        val parsed = get<ApiResponse<SpaceArchiveData>>(url)
+        if (parsed.code != 0) {
+            throw BiliApiException(parsed.code, parsed.message)
+        }
+        return parsed.data?.list?.vlist.orEmpty()
+    }
+
+    /** Follower count for the space header. Best-effort: the list is useful without it. */
+    suspend fun spaceStat(mid: Long): SpaceStat? = runCatching {
+        get<ApiResponse<SpaceStat>>("${BiliConstants.API_HOST}/x/relation/stat?vmid=$mid").data
+    }.getOrNull()
+
+    /** Downloads an avatar image (uploader faces are cached for offline viewing). */
+    suspend fun downloadImage(url: String): ByteArray? = runCatching {
+        rawGetBytes(url)
+    }.getOrNull()
 
     @Serializable
     private data class CommentPageData(

@@ -62,6 +62,7 @@ fun SettingsScreen(onOpenLogin: () -> Unit = {}) {
     var count by remember { mutableIntStateOf(settings.prefetchCount) }
     var maxDuration by remember { mutableIntStateOf(settings.maxDurationMinutes) }
     var quotaGb by remember { mutableIntStateOf(settings.quotaGb) }
+    var commentMb by remember { mutableIntStateOf(settings.commentCacheMb) }
     var deleteAfterWatch by remember { mutableStateOf(settings.deleteAfterWatch) }
     var feedSource by remember { mutableStateOf(settings.feedSource) }
     var refreshTick by remember { mutableIntStateOf(0) }
@@ -192,10 +193,34 @@ fun SettingsScreen(onOpenLogin: () -> Unit = {}) {
             )
 
             Text(
-                text = "当前实际占用：${formatBytes(app.bilibilisave.media.cache.VodCache.sizeBytes())}",
+                text = "当前实际占用：${formatBytes(app.bilibilisave.media.cache.VodCache.sizeBytes())}" +
+                    "（弹幕 ${formatBytes(app.bilibilisave.media.cache.DanmakuStore.totalBytes())}）",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontSize = 12.sp,
                 modifier = Modifier.padding(top = 8.dp),
+            )
+
+            OptionRow(
+                title = "简介 / 评论缓存上限",
+                subtitle = "评论按 JSON 存，一页约 20-40KB；超出后按最旧优先清理。选 0 则完全不缓存",
+                options = CacheSettings.COMMENT_MB_OPTIONS.map {
+                    if (it == 0) "关闭" else "$it MB"
+                },
+                selectedIndex = CacheSettings.COMMENT_MB_OPTIONS.indexOf(commentMb).coerceAtLeast(0),
+                onSelect = { index ->
+                    commentMb = CacheSettings.COMMENT_MB_OPTIONS[index]
+                    settings.commentCacheMb = commentMb
+                    app.bilibilisave.media.cache.CommentStore.quotaBytes = settings.commentCacheBytes
+                    refreshTick++
+                },
+            )
+
+            Text(
+                text = "评论缓存占用：" +
+                    formatBytes(app.bilibilisave.media.cache.CommentStore.totalBytes()),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(top = 4.dp),
             )
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))

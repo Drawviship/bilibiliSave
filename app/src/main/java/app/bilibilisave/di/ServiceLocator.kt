@@ -66,7 +66,7 @@ object ServiceLocator {
             VodCache.init(app, settings.quotaBytes)
             CachedMetaStore.init(app)
             DanmakuStore.init(app)
-            CommentStore.init(app)
+            CommentStore.init(app, settings.commentCacheBytes)
             WatchHistory.init(app)
             DislikeStore.init(app)
             PrefetchQueue.init(app)

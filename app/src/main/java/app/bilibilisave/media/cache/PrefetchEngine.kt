@@ -146,6 +146,17 @@ object PrefetchEngine {
     private suspend fun prefetchDetailAndComments(api: BiliApi, videoKey: String) {
         val detail = runCatching { api.videoDetail(videoKey) }.getOrNull() ?: return
         CommentStore.writeDetail(videoKey, detail)
+
+        // The uploader's face is part of the video's identity: keep it for offline playback.
+        val owner = detail.owner
+        if (owner != null && owner.mid > 0 && !AvatarStore.has(owner.mid)) {
+            val face = owner.face?.takeIf { it.isNotBlank() }
+            if (face != null) {
+                val url = if (face.startsWith("//")) "https:$face" else face
+                api.downloadImage(url)?.let { AvatarStore.write(owner.mid, it) }
+            }
+        }
+
         val oid = detail.aid.takeIf { it > 0 } ?: return
         val feed = runCatching { api.comments(oid, page = 1) }.getOrNull() ?: return
         CommentStore.writePage(videoKey, 1, feed.total, feed.comments)

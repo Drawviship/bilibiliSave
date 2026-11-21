@@ -50,6 +50,23 @@ class CacheSettings private constructor(private val prefs: SharedPreferences) {
         get() = prefs.getBoolean(KEY_DANMAKU, true)
         set(value) = prefs.edit().putBoolean(KEY_DANMAKU, value).apply()
 
+    /**
+     * Cap for the 简介 + comment cache, in MB. `0` turns comment caching off entirely.
+     *
+     * Kept separate from the video quota because the two have wildly different value densities:
+     * a page of comments is ~30KB, a video is hundreds of MB.
+     */
+    var commentCacheMb: Int
+        get() = prefs.getInt(KEY_COMMENT_MB, DEFAULT_COMMENT_MB)
+        set(value) = prefs.edit().putInt(KEY_COMMENT_MB, value).apply()
+
+    /** Cache the uploader's avatar on disk so it survives offline playback. */
+    var cacheUpAvatar: Boolean
+        get() = prefs.getBoolean(KEY_UP_AVATAR, true)
+        set(value) = prefs.edit().putBoolean(KEY_UP_AVATAR, value).apply()
+
+    val commentCacheBytes: Long get() = commentCacheMb.toLong() * 1024 * 1024
+
     val quotaBytes: Long get() = quotaGb.toLong() * 1024 * 1024 * 1024
 
     companion object {
@@ -61,14 +78,18 @@ class CacheSettings private constructor(private val prefs: SharedPreferences) {
         private const val KEY_DELETE_AFTER_WATCH = "delete_after_watch"
         private const val KEY_FEED_SOURCE = "feed_source"
         private const val KEY_DANMAKU = "danmaku_enabled"
+        private const val KEY_COMMENT_MB = "comment_cache_mb"
+        private const val KEY_UP_AVATAR = "cache_up_avatar"
 
         const val DEFAULT_COUNT = 8
         const val DEFAULT_MAX_DURATION = 20
         const val DEFAULT_QUOTA_GB = 3
+        const val DEFAULT_COMMENT_MB = 50
 
         val COUNT_OPTIONS = listOf(3, 5, 8, 12)
         val DURATION_OPTIONS = listOf(10, 20, 30, 60)
         val QUOTA_OPTIONS = listOf(1, 2, 3, 5, 10)
+        val COMMENT_MB_OPTIONS = listOf(0, 20, 50, 100, 200)
 
         @Volatile
         private var instance: CacheSettings? = null
