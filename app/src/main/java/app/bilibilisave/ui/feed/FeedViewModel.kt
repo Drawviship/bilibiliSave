@@ -160,6 +160,16 @@ class FeedViewModel : ViewModel() {
         this is BiliApiException && isRiskControlled -> "请求被 B 站风控拦截（$code），稍后再试"
         this is BiliApiException && isLoginRequired -> "需要登录后使用"
         this is BiliApiException -> "接口错误 $code：${rawMessage ?: "未知"}"
+        // Transport failures used to leak through as "connection closed" / "Failed to connect to
+        // api.bilibili.com" — English, and meaningless to a user who just lost Wi-Fi.
+        this is java.net.UnknownHostException -> "网络已断开，联网后会自动刷新"
+        this is java.net.SocketException -> "网络连接被中断，联网后会自动刷新"
+        this is java.net.SocketTimeoutException -> "网络超时，请稍后重试"
+        this is java.io.InterruptedIOException -> "网络超时，请稍后重试"
+        // Catch-all for transport errors. OkHttp surfaces most of them as a bare
+        // `java.io.IOException("Connection closed")` rather than a typed SocketException, so the
+        // branches above miss them and the raw English text used to reach the UI.
+        this is java.io.IOException -> "网络连接失败，联网后会自动刷新"
         else -> message ?: "网络请求失败"
     }
 

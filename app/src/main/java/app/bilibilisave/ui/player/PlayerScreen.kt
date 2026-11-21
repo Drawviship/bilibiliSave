@@ -76,6 +76,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -106,6 +107,9 @@ private const val PROGRESS_SAVE_INTERVAL_MS = 5000L
 
 /** How often the on-screen clock refreshes. */
 private const val UI_TICK_MS = 400L
+
+/** 400ms ticks: 20 of them is ~8s of a player that has data to fetch and cannot get it. */
+private const val STUCK_TICKS = 20
 
 /** Resume only when the saved position is meaningfully into the video. */
 private const val RESUME_MIN_MS = 5000L
@@ -165,6 +169,7 @@ fun PlayerScreen(
     var resolvedCid by remember(video.videoKey) { mutableLongStateOf(video.cid) }
     val isVerticalVideo = videoAspect < 1f
     var isBuffering by remember { mutableStateOf(false) }
+    val bufferingTicks = remember { intArrayOf(0) }
 
     // --- below-the-video panes -----------------------------------------------------------
     var selectedTab by remember { mutableStateOf(PlayerTab.INTRO) }
@@ -388,7 +393,7 @@ fun PlayerScreen(
         // `reloadKey > 0` means the network just came back. Only retry when the previous attempt
         // actually failed — reloading a video that is already playing would restart the stream
         // for nothing.
-        if (reloadKey > 0 && errorText == null) return@LaunchedEffect
+        if (reloadKey > 0 && errorText == null && !isBuffering) return@LaunchedEffect
         load(qn = 127, seekToMs = null, autoPlay = true, cid = resolvedCid)
     }
 
@@ -552,7 +557,36 @@ fun PlayerScreen(
             }
             isPlaying = exoPlayer.isPlaying
             isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING
+            // A buffering player with no data is the only symptom of "Wi-Fi dropped while
+            // watching": no request is in flight, so nothing fails and nothing would notice.
+            // After ~8s stuck, treat it as an outage and start probing.
+            if (isBuffering) {
+                bufferingTicks[0]++
+                if (bufferingTicks[0] == STUCK_TICKS) NetworkMonitor.reportFailure()
+            } else {
+                bufferingTicks[0] = 0
+            }
         }
+    }
+
+    // Network-level playback failures (Wi-Fi dropped mid-stream) must reach the UI, otherwise the
+    // player just sits on a frozen frame until the buffer runs dry.
+    DisposableEffect(exoPlayer) {
+        val listener = object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                val networkRelated = error.errorCode ==
+                    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
+                if (networkRelated) {
+                    NetworkMonitor.reportFailure()
+                    errorText = "网络中断了，连接恢复后会自动继续"
+                }
+            }
+        }
+        exoPlayer.addListener(listener)
+        onDispose { exoPlayer.removeListener(listener) }
     }
 
     // Progress persistence + completion bookkeeping.
@@ -748,7 +782,11 @@ fun PlayerScreen(
             // happening: resolving the manifest vs. waiting for the decoder to have data.
             if (isLoading || isBuffering) {
                 PlayerLoadingOverlay(
-                    text = if (isLoading) "正在解析播放地址…" else "缓冲中…",
+                    text = when {
+                        !online -> "网络已断开，等待恢复…"
+                        isLoading -> "正在解析播放地址…"
+                        else -> "缓冲中…"
+                    },
                     modifier = Modifier.align(Alignment.Center),
                 )
             }

@@ -38,6 +38,7 @@ object NetworkMonitor {
     private const val POLL_INTERVAL_MS = 2000L
     private const val PROBE_TIMEOUT_MS = 2500
     private const val PROBE_URL = "https://api.bilibili.com/x/frontend/finger/spi"
+    private const val PROBE_CONFIRMATIONS = 2
 
     private val _online = MutableStateFlow(true)
     val online: StateFlow<Boolean> = _online.asStateFlow()
@@ -106,10 +107,18 @@ object NetworkMonitor {
         markOffline("request failed")
         if (pollJob?.isActive == true) return
         pollJob = scope.launch {
+            var consecutive = 0
             while (isActive) {
                 if (probeReal()) {
-                    update(true, "probe ok")
-                    return@launch
+                    // Two in a row: a caching proxy can answer once while the real route is
+                    // still down, and flipping back too eagerly produces a true/false flicker.
+                    consecutive++
+                    if (consecutive >= PROBE_CONFIRMATIONS) {
+                        update(true, "probe ok x$consecutive")
+                        return@launch
+                    }
+                } else {
+                    consecutive = 0
                 }
                 delay(POLL_INTERVAL_MS)
             }
@@ -164,7 +173,9 @@ object NetworkMonitor {
      * Blocking — only call from the polling coroutine (Dispatchers.IO).
      */
     private fun probeReal(): Boolean = runCatching {
-        val connection = URL(PROBE_URL).openConnection() as HttpURLConnection
+        // Cache-buster: a proxy will happily serve the cached response otherwise.
+        val connection = URL("$PROBE_URL?_=${System.currentTimeMillis()}")
+            .openConnection() as HttpURLConnection
         connection.connectTimeout = PROBE_TIMEOUT_MS
         connection.readTimeout = PROBE_TIMEOUT_MS
         connection.instanceFollowRedirects = false
