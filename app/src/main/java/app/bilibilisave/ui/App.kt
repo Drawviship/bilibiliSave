@@ -24,6 +24,7 @@ import app.bilibilisave.core.model.Owner
 import app.bilibilisave.media.cache.CachedMeta
 import app.bilibilisave.ui.cache.CacheManagerScreen
 import app.bilibilisave.ui.feed.FeedScreen
+import app.bilibilisave.ui.history.HistoryScreen
 import app.bilibilisave.ui.login.LoginScreen
 import app.bilibilisave.ui.player.PlayerScreen
 import app.bilibilisave.ui.space.SpaceScreen
@@ -98,6 +99,7 @@ fun BiliSaveAppRoot() {
             when (tab) {
                 0 -> FeedScreen(refreshKey = feedRefreshKey, onItemClick = { push(Screen.Player(it)) })
                 1 -> CacheManagerScreen(onOpenVideo = { meta -> push(Screen.Player(meta.toFeedItem())) })
+                2 -> HistoryScreen(onOpenVideo = { push(Screen.Player(it)) })
                 else -> SettingsScreen(onOpenLogin = { loggingIn = true })
             }
         }
@@ -106,7 +108,7 @@ fun BiliSaveAppRoot() {
                 selectedTextColor = MaterialTheme.colorScheme.primary,
                 indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f),
             )
-            listOf("推荐" to "荐", "缓存" to "存", "设置" to "设")
+            listOf("推荐" to "荐", "缓存" to "存", "历史" to "史", "设置" to "设")
                 .forEachIndexed { index, (label, glyph) ->
                     NavigationBarItem(
                         selected = tab == index,

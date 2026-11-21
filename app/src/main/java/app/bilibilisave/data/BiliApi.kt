@@ -456,6 +456,49 @@ class BiliApi(
         get<ApiResponse<SpaceStat>>("${BiliConstants.API_HOST}/x/relation/stat?vmid=$mid").data
     }.getOrNull()
 
+    /**
+     * Reports playback progress to Bilibili (`/x/click-interface/web/heartbeat`).
+     *
+     * This is what makes the video appear in the account's 历史记录 with the right resume point,
+     * the same call the web player makes every ~15s. Best effort: never let a failed report
+     * disturb playback.
+     */
+    suspend fun reportProgress(
+        aid: Long,
+        bvid: String?,
+        cid: Long,
+        playedSeconds: Long,
+        startTsSeconds: Long,
+    ): Boolean {
+        val csrf = cookieJar["bili_jct"] ?: return false
+        if (cid <= 0 || (aid <= 0 && bvid.isNullOrBlank())) return false
+        val form = FormBody.Builder()
+            .apply {
+                if (aid > 0) add("aid", aid.toString())
+                if (!bvid.isNullOrBlank()) add("bvid", bvid)
+                add("cid", cid.toString())
+                add("type", "3")
+                add("sub_type", "0")
+                add("play_type", "0")
+                add("played_time", playedSeconds.coerceAtLeast(0).toString())
+                add("realtime", playedSeconds.coerceAtLeast(0).toString())
+                add("real_interrupt_count", "0")
+                add("start_ts", startTsSeconds.toString())
+                add("csrf", csrf)
+            }
+            .build()
+        val request = Request.Builder()
+            .url("${BiliConstants.API_HOST}/x/click-interface/web/heartbeat")
+            .post(form)
+            .build()
+        return runCatching {
+            val body = client.newCall(request).await().use { it.body.string() }
+            BiliJson.decodeFromString<ApiResponse<kotlinx.serialization.json.JsonElement>>(body).code == 0
+        }.onFailure {
+            android.util.Log.w("BiliHistory", "heartbeat failed", it)
+        }.getOrDefault(false)
+    }
+
     /** Downloads an avatar image (uploader faces are cached for offline viewing). */
     suspend fun downloadImage(url: String): ByteArray? = runCatching {
         rawGetBytes(url)

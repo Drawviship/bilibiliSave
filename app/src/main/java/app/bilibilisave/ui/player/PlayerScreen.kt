@@ -111,6 +111,9 @@ private const val UI_TICK_MS = 400L
 /** 400ms ticks: 20 of them is ~8s of a player that has data to fetch and cannot get it. */
 private const val STUCK_TICKS = 20
 
+/** Playback speed while the video area is long-pressed, matching the official app. */
+private const val BOOST_SPEED = 3f
+
 /** Resume only when the saved position is meaningfully into the video. */
 private const val RESUME_MIN_MS = 5000L
 
@@ -170,6 +173,8 @@ fun PlayerScreen(
     val isVerticalVideo = videoAspect < 1f
     var isBuffering by remember { mutableStateOf(false) }
     val bufferingTicks = remember { intArrayOf(0) }
+    // True while a long-press is holding playback at 3x.
+    var boosting by remember { mutableStateOf(false) }
 
     // --- below-the-video panes -----------------------------------------------------------
     var selectedTab by remember { mutableStateOf(PlayerTab.INTRO) }
@@ -598,14 +603,38 @@ fun PlayerScreen(
         onDispose { exoPlayer.removeListener(listener) }
     }
 
-    // Progress persistence + completion bookkeeping.
+    // Progress persistence + completion bookkeeping + Bilibili heartbeat.
+    val heartbeatTicks = remember { intArrayOf(0) }
+    val playbackStartTs = remember(videoKey) { System.currentTimeMillis() / 1000 }
     LaunchedEffect(Unit) {
         while (true) {
             delay(PROGRESS_SAVE_INTERVAL_MS)
             val duration = exoPlayer.duration
             val position = exoPlayer.currentPosition
             if (duration > 0 && position > 0) {
-                WatchHistory.markWatched(videoKey, progressMs = position, durationMs = duration)
+                WatchHistory.markWatched(
+                    bvid = videoKey,
+                    progressMs = position,
+                    durationMs = duration,
+                    title = video.title,
+                    cover = video.cover,
+                    upName = video.owner?.name,
+                    cid = resolvedCid,
+                )
+                // Every ~30s, tell Bilibili where we are — this is what puts the video in the
+                // account's history with the right resume point.
+                heartbeatTicks[0]++
+                if (heartbeatTicks[0] % 6 == 0 && online && resolvedCid > 0) {
+                    scope.launch {
+                        ServiceLocator.api.reportProgress(
+                            aid = commentOid,
+                            bvid = video.bvid,
+                            cid = resolvedCid,
+                            playedSeconds = position / 1000,
+                            startTsSeconds = playbackStartTs,
+                        )
+                    }
+                }
                 if (position >= duration * COMPLETE_RATIO && !pendingDelete) {
                     pendingDelete = true
                 }
@@ -721,6 +750,22 @@ fun PlayerScreen(
                             onDoubleTap = {
                                 if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
                                 controlsVisible = true
+                            },
+                            // Long-press = temporary 3x playback, like the official app. `onPress`
+                            // runs for every gesture and awaits release, so it is where the
+                            // restore happens — `onLongPress` alone has no "finger lifted" event.
+                            onLongPress = {
+                                boosting = true
+                                exoPlayer.setPlaybackSpeed(BOOST_SPEED)
+                                gestureHint = "3x 倍速播放中，松手恢复"
+                            },
+                            onPress = {
+                                tryAwaitRelease()
+                                if (boosting) {
+                                    boosting = false
+                                    exoPlayer.setPlaybackSpeed(speed)
+                                    gestureHint = null
+                                }
                             },
                         )
                     }
