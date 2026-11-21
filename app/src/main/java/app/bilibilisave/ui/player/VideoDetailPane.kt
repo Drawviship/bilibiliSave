@@ -240,13 +240,6 @@ fun IntroPane(
             lineHeight = 19.sp,
             modifier = Modifier.padding(top = 12.dp),
         )
-
-        Text(
-            text = "手势：左半屏上下滑调亮度 · 右半屏调音量 · 横滑拖进度 · 双击暂停",
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            fontSize = 10.sp,
-            modifier = Modifier.padding(top = 16.dp, bottom = 20.dp),
-        )
     }
 }
 
