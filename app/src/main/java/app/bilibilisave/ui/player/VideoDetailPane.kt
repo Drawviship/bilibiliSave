@@ -194,7 +194,7 @@ fun IntroPane(
             text = when {
                 description.isNotEmpty() -> description
                 detailLoading -> "正在加载简介…"
-                detail == null -> "简介加载失败，下拉刷新或稍后重试"
+                detail == null -> "简介没能加载（可能是离线且没有本地缓存）"
                 else -> "这个视频没有简介"
             },
             color = if (description.isEmpty()) {

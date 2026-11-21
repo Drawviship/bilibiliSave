@@ -335,7 +335,11 @@ fun PlayerScreen(
                     exoPlayer.playWhenReady = autoPlay
                     playingFromCache = true
                 } else {
-                    errorText = error.message ?: "播放地址获取失败"
+                    errorText = if (!ServiceLocator.isOnline(context)) {
+                        "当前没有网络，而这个视频没有缓存"
+                    } else {
+                        error.message ?: "播放地址获取失败"
+                    }
                 }
                 isLoading = false
             }

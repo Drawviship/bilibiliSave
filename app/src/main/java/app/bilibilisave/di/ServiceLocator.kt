@@ -116,11 +116,26 @@ object ServiceLocator {
     }
 
     /** True when the active network is Wi-Fi or otherwise unmetered. */
-    fun isUnmetered(context: Context = appContext): Boolean {        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    fun isUnmetered(context: Context = appContext): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return false
         val network = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(network) ?: return false
         return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }
+
+    /**
+     * True when a network with actual internet access is available.
+     *
+     * Lets the player turn "connection closed" into a sentence a human can act on: being offline
+     * without a cached copy is not an app failure.
+     */
+    fun isOnline(context: Context = appContext): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 }
