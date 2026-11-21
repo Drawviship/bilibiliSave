@@ -83,11 +83,17 @@ fun BiliSaveAppRoot() {
     }
 }
 
-private fun CachedMeta.toFeedItem(): FeedItem = FeedItem(
-    bvid = bvid,
-    cid = cid,
-    title = title,
-    pic = cover,
-    duration = duration,
-    owner = upName?.let { Owner(name = it) },
-)
+private fun CachedMeta.toFeedItem(): FeedItem {
+    // Cache keys are `videoKey`, i.e. `BV...` or `av<aid>`. Recovering the aid matters because
+    // the danmaku endpoint takes `pid` (the aid) alongside `cid`.
+    val aid = bvid.removePrefix("av").toLongOrNull() ?: 0L
+    return FeedItem(
+        id = aid,
+        bvid = bvid.takeIf { !it.startsWith("av") },
+        cid = cid,
+        title = title,
+        pic = cover,
+        duration = duration,
+        owner = upName?.let { Owner(name = it) },
+    )
+}

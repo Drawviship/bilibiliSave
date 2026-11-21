@@ -32,6 +32,10 @@ class PrefetchWorker(
         var processed = 0
         var refills = 0
 
+        // Videos cached before danmaku caching existed still need their comments.
+        runCatching { PrefetchEngine.backfillDanmaku(ServiceLocator.api, MAX_DANMAKU_BACKFILL) }
+            .onSuccess { if (it > 0) Log.i(TAG, "danmaku backfilled=$it") }
+
         while (!isStopped &&
             processed < MAX_PER_RUN &&
             System.currentTimeMillis() - startedAt < MAX_RUN_MILLIS
@@ -118,5 +122,8 @@ class PrefetchWorker(
 
         /** Treat 90% of the quota as "full enough, stop background filling". */
         private const val REFILL_RATIO = 0.9
+
+        /** Videos per worker run whose missing danmaku gets backfilled. */
+        private const val MAX_DANMAKU_BACKFILL = 3
     }
 }

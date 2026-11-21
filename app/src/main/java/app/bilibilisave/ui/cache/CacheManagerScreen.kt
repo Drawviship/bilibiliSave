@@ -45,6 +45,7 @@ import app.bilibilisave.core.model.formatDuration
 import app.bilibilisave.di.ServiceLocator
 import app.bilibilisave.media.cache.CachedMeta
 import app.bilibilisave.media.cache.CachedMetaStore
+import app.bilibilisave.media.cache.DanmakuStore
 import app.bilibilisave.media.cache.PrefetchQueue
 import app.bilibilisave.media.cache.VodCache
 import app.bilibilisave.media.cache.WatchHistory
@@ -135,6 +136,10 @@ fun CacheManagerScreen(
                         append("只缓存还没看过的视频；看到 90% 以上算已看")
                         if (ServiceLocator.settings.deleteAfterWatch) append("，届时自动释放磁盘")
                         if (queued > 0) append("。后台还有 $queued 条待下载")
+                        val danmakuBytes = DanmakuStore.totalBytes()
+                        if (danmakuBytes > 0) {
+                            append("。其中弹幕 ${formatBytes(danmakuBytes)}（随视频一起离线可用）")
+                        }
                     },
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontSize = 11.sp,

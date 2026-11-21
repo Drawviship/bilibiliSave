@@ -61,6 +61,11 @@ object PrefetchEngine {
                     savedAt = System.currentTimeMillis(),
                 ),
             )
+
+            // Cache the comments together with the bytes: a cached video must be watchable —
+            // and feel complete — with no network at all.
+            prefetchDanmaku(api, job.cid, job.duration.takeIf { it > 0 } ?: info.timelength / 1000)
+
             Log.i(TAG, "prefetched ${job.bvid}/${job.cid} (${video.height}p, ${video.codecs})")
             return true
         } catch (e: BiliApiException) {
@@ -87,4 +92,51 @@ object PrefetchEngine {
             enqueuedAt = System.currentTimeMillis(),
         )
     }
+
+    /**
+     * Downloads every 6-minute danmaku segment of a video, skipping spans already on disk.
+     *
+     * Failures are swallowed on purpose: a video whose comments could not be fetched is still a
+     * perfectly good cached video, and the prefetch job must not fail because of it.
+     */
+    private suspend fun prefetchDanmaku(api: BiliApi, cid: Long, durationSeconds: Long) {
+        if (cid <= 0) return
+        val segments = if (durationSeconds > 0) {
+            ((durationSeconds + SEGMENT_SECONDS - 1) / SEGMENT_SECONDS).toInt().coerceAtMost(MAX_SEGMENTS)
+        } else {
+            DEFAULT_SEGMENTS
+        }
+        var fetched = 0
+        for (index in 1..segments) {
+            if (DanmakuStore.has(cid, index)) continue
+            val bytes = runCatching { api.danmakuSegment(cid, 0, index) }.getOrNull() ?: continue
+            DanmakuStore.write(cid, index, bytes)
+            fetched++
+        }
+        if (fetched > 0) Log.i(TAG, "danmaku $cid: $fetched/$segments segments cached")
+    }
+
+    /**
+     * Brings already-cached videos up to date with danmaku.
+     *
+     * Those cached before danmaku caching existed (or whose comment fetch failed) would
+     * otherwise stay comment-less forever, since [prefetchOne] skips anything already in
+     * [CachedMetaStore]. Bounded per call so a single worker run cannot spend all its time here.
+     */
+    suspend fun backfillDanmaku(api: BiliApi, limit: Int = 3): Int {
+        if (!DanmakuStore.isInitialized()) return 0
+        var done = 0
+        for (meta in CachedMetaStore.all()) {
+            if (done >= limit) break
+            if (meta.cid <= 0) continue
+            if (DanmakuStore.has(meta.cid, 1)) continue
+            prefetchDanmaku(api, meta.cid, meta.duration)
+            done++
+        }
+        return done
+    }
+
+    private const val SEGMENT_SECONDS = 360L
+    private const val MAX_SEGMENTS = 4
+    private const val DEFAULT_SEGMENTS = 2
 }

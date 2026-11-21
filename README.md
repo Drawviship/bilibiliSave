@@ -19,6 +19,7 @@
 | DASH 播放（音视频分离 → `MergingMediaSource`） | ✅ 真机播放正常 |
 | **播放器：全屏横屏 / 手势 / 清晰度 / 倍速 / 续播** | ✅ 已实现 |
 | **弹幕（`seg.so` protobuf → Compose Canvas 渲染）** | ✅ 已实现 |
+| **弹幕随视频一起缓存（离线也有弹幕）** | ✅ 已落盘 `files/danmaku/` |
 | 推荐流自动预缓存（前 N 条整条落盘） | ✅ 已落盘 4.9GB+ / 配额 90% 自动补 |
 | 缓存元数据持久化 + 断网离线播放 | ✅ 飞行模式验证通过 |
 | 离线模式列表（断网时展示已缓存内容） | ✅ 已实现 |
@@ -97,13 +98,16 @@ app/src/main/java/app/bilibilisave/
 
 不使用 `PlayerView` 自带控制器（`useController = false`），控制层自绘，弹幕层夹在视频与控制栏之间。
 
-- **全屏**：点 `⤢` 走 `SENSOR_LANDSCAPE`，同时隐藏系统栏；返回键先退全屏再退出播放
+- **图标**：播放/暂停、全屏都是 `Canvas` 画的矢量图形，不是 `⏸` / `▶` 字符。
+  这两个 Unicode 符号在 Android 上分别落进 emoji 字体和普通字体，一个渲染成彩色方块、
+  一个是单色三角，看起来不像一对；现在两者同处 20dp 画布、同色同圆角
+- **全屏**：点右下角四角箭头走 `SENSOR_LANDSCAPE`，同时隐藏系统栏；返回键先退全屏再退出播放
   （`MainActivity` 已声明 `configChanges`，旋转不重建 Activity，播放状态不丢）
 - **手势**：左半屏上下滑 = 亮度，右半屏上下滑 = 音量，横向滑 = 拖进度（中央提示气泡）；
   单击显隐控制栏，双击暂停/继续；播放中 4.5s 自动隐藏
-- **清晰度**：`playurl` 的 `accept_quality` / `accept_description` 直接映射成菜单，
-  切换时重新取流并 seek 回原位置
-- **倍速**：0.5x – 2x，`ExoPlayer.setPlaybackSpeed`
+- **清晰度 / 倍速**：用列表对话框而不是锚定下拉菜单 —— 下拉菜单在视频全屏面上要自己找窗口
+  凭证，控制栏一自动隐藏锚点就没了；对话框点击区域大、行为稳定
+- **清晰度切换**：重新取流并 seek 回原位置
 - **续播**：`WatchHistory` 每 5s 落一次进度，再进同一视频从断点开始；
   但进度 ≥95% 视为看完，从头播
 - **看完才删缓存**：进度 ≥90% 才标记 `pendingDelete`，且真正删除发生在**离开播放页时**
@@ -112,13 +116,19 @@ app/src/main/java/app/bilibilisave/
 ## 弹幕
 
 - 接口 `/x/v2/dm/wbi/web/seg.so`（WBI 签名，`type=1&oid={cid}&pid={aid}&segment_index=N`），
-  按 6 分钟一段拉取，最多 4 段
+  按 6 分钟一段拉取，最多 4 段。实测 `pid` 可以省略/传 0，只有 `oid`（cid）是必需的
 - 返回的是 protobuf，`core/model/Danmaku.kt` 里手写了 wire-format 解码器
   （varint / length-delimited / fixed32 / fixed64），不引入 `protobuf-javalite` 与代码生成
 - 渲染用 Compose `Canvas` + `withFrameNanos` 逐帧驱动，位置直接读 `ExoPlayer.currentPosition`，
   **seek 之后弹幕自动跟着跳**（时间轴动画做不到这一点）
 - 支持滚动弹幕（mode 1-3/6）与顶部/底部固定弹幕（5/4）；轨道用贪心装箱分配，
   文字带 1px 黑描边保证在亮画面上可读
+- **弹幕随视频一起缓存**：预取视频时把每段弹幕的原始字节写进 `files/danmaku/{cid}_{seg}.bin`
+  （`DanmakuStore`），播放时先读本地、缺了才请求网络并落盘。所以飞行模式下缓存的视频
+  **弹幕也还在**；删缓存时弹幕文件一起删
+- 老缓存没有弹幕文件，`PrefetchWorker` 每次运行会挑 3 条缺弹幕的补上（`backfillDanmaku`），
+  现有缓存会自动补齐
+- 空分段也会写一个空文件，记下「这段没有弹幕」，避免每次打开都重新请求
 
 ## 不感兴趣
 

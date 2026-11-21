@@ -90,12 +90,15 @@ object VodCache {
     fun removeCached(meta: CachedMeta) {
         listOfNotNull(meta.videoKey, meta.audioKey).forEach { remove(it) }
         CachedMetaStore.remove(meta.bvid)
+        // Danmaku is part of "the video" for the user, so it goes with it.
+        DanmakuStore.removeFor(meta.cid)
     }
 
     /** Deletes every cached byte and all metadata. */
     fun clearAllCached() {
         clearAll()
         CachedMetaStore.clear()
+        DanmakuStore.clear()
     }
 
     /** Stable cache key for a video track. */

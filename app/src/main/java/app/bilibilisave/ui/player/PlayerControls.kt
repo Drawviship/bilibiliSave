@@ -1,5 +1,6 @@
 package app.bilibilisave.ui.player
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -28,8 +29,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -150,7 +157,10 @@ fun PlayerBottomBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            ControlIcon(text = if (isPlaying) "⏸" else "▶", onClick = onPlayPause)
+            GlyphButton(
+                glyph = if (isPlaying) PlayerGlyph.PAUSE else PlayerGlyph.PLAY,
+                onClick = onPlayPause,
+            )
 
             Text(
                 text = "${formatPlayTime(positionMs)} / ${formatPlayTime(durationMs)}",
@@ -176,8 +186,8 @@ fun PlayerBottomBar(
                 onSelect = onSelectQuality,
             )
 
-            ControlIcon(
-                text = if (isFullscreen) "⤡" else "⤢",
+            GlyphButton(
+                glyph = if (isFullscreen) PlayerGlyph.EXIT_FULLSCREEN else PlayerGlyph.FULLSCREEN,
                 onClick = onToggleFullscreen,
             )
         }
@@ -220,6 +230,112 @@ private fun ControlIcon(
         )
     }
 }
+
+/**
+ * Player glyphs are drawn on a canvas instead of being text.
+ *
+ * `⏸` (U+23F8) and `▶` (U+25B6) fall into different Android fonts — the pause sign renders as a
+ * coloured emoji square while play renders as a monochrome triangle, so the two buttons never
+ * looked like a pair. Drawing both from the same 20dp box with the same fill and corner radius
+ * makes them visually identical.
+ */
+private enum class PlayerGlyph { PLAY, PAUSE, FULLSCREEN, EXIT_FULLSCREEN }
+
+@Composable
+private fun GlyphButton(
+    glyph: PlayerGlyph,
+    onClick: () -> Unit,
+    highlighted: Boolean = false,
+) {
+    Box(
+        modifier = Modifier
+            .size(34.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        val tint = if (highlighted) ACCENT else Color.White
+        Canvas(modifier = Modifier.size(20.dp)) {
+            drawPlayerGlyph(glyph, tint)
+        }
+    }
+}
+
+private fun DrawScope.drawPlayerGlyph(glyph: PlayerGlyph, tint: Color) {
+    val w = size.width
+    val h = size.height
+    when (glyph) {
+        PlayerGlyph.PLAY -> {
+            val path = Path().apply {
+                moveTo(w * 0.30f, h * 0.14f)
+                lineTo(w * 0.86f, h * 0.50f)
+                lineTo(w * 0.30f, h * 0.86f)
+                close()
+            }
+            drawPath(path, tint)
+        }
+
+        PlayerGlyph.PAUSE -> {
+            val barWidth = w * 0.18f
+            val corner = CornerRadius(barWidth * 0.34f)
+            val top = h * 0.14f
+            val barHeight = h * 0.72f
+            // Two bars symmetric around the centre, with the same total width as the triangle.
+            drawRoundRect(
+                color = tint,
+                topLeft = Offset(w * 0.26f, top),
+                size = Size(barWidth, barHeight),
+                cornerRadius = corner,
+            )
+            drawRoundRect(
+                color = tint,
+                topLeft = Offset(w * 0.56f, top),
+                size = Size(barWidth, barHeight),
+                cornerRadius = corner,
+            )
+        }
+
+        PlayerGlyph.FULLSCREEN, PlayerGlyph.EXIT_FULLSCREEN -> {
+            // Four corner brackets; "in" points outward (expand), "out" points inward.
+            val arm = w * 0.26f
+            val stroke = w * 0.11f
+            val inset = w * 0.06f
+            val near = inset
+            val far = w - inset
+            val dir = if (glyph == PlayerGlyph.FULLSCREEN) 1f else -1f
+            val corners = listOf(
+                // x, y, dx, dy
+                floatArrayOf(near, near, 1f, 1f),
+                floatArrayOf(far, near, -1f, 1f),
+                floatArrayOf(near, far, 1f, -1f),
+                floatArrayOf(far, far, -1f, -1f),
+            )
+            for (corner in corners) {
+                val x = corner[0]
+                val y = corner[1]
+                val dx = corner[2] * dir
+                val dy = corner[3] * dir
+                drawLine(
+                    color = tint,
+                    start = Offset(x, y),
+                    end = Offset(x + arm * dx, y),
+                    strokeWidth = stroke,
+                    cap = StrokeCap.Round,
+                )
+                drawLine(
+                    color = tint,
+                    start = Offset(x, y),
+                    end = Offset(x, y + arm * dy),
+                    strokeWidth = stroke,
+                    cap = StrokeCap.Round,
+                )
+            }
+        }
+    }
+}
+
+/** Bilibili's own accent blue. */
+private val ACCENT = Color(0xFF00AEEC)
 
 @Composable
 private fun SpeedMenu(current: Float, onSelect: (Float) -> Unit) {

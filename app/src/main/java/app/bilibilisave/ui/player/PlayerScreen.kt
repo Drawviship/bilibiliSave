@@ -63,6 +63,7 @@ import app.bilibilisave.core.model.PlayInfo
 import app.bilibilisave.core.model.formatCount
 import app.bilibilisave.di.ServiceLocator
 import app.bilibilisave.media.cache.CachedMetaStore
+import app.bilibilisave.media.cache.DanmakuStore
 import app.bilibilisave.media.cache.VodCache
 import app.bilibilisave.media.cache.WatchHistory
 import kotlinx.coroutines.delay
@@ -119,6 +120,7 @@ fun PlayerScreen(
     var speed by remember { mutableFloatStateOf(1f) }
     var danmakuEnabled by remember { mutableStateOf(ServiceLocator.settings.danmakuEnabled) }
     var danmakuItems by remember { mutableStateOf<List<DanmakuElem>>(emptyList()) }
+    var danmakuFromCache by remember { mutableStateOf(false) }
 
     var qualities by remember { mutableStateOf<List<String>>(emptyList()) }
     var qualityIds by remember { mutableStateOf<List<Int>>(emptyList()) }
@@ -243,10 +245,12 @@ fun PlayerScreen(
         load(qn = 127, seekToMs = null, autoPlay = true)
     }
 
-    // Danmaku: one request per 6-minute segment, capped so a 3-hour video cannot flood memory.
+    // Danmaku: prefer the on-disk copy written by the prefetcher, so a cached video plays with
+    // its comments even in airplane mode. Segments are 6 minutes each.
     LaunchedEffect(videoKey, video.cid) {
         if (video.cid <= 0) return@LaunchedEffect
         val durationSec = video.durationSeconds.takeIf { it > 0 }
+            ?: CachedMetaStore.get(videoKey)?.duration?.takeIf { it > 0 }
             ?: currentPlayInfo?.timelength?.div(1000)
             ?: 0L
         val segments = if (durationSec > 0) {
@@ -256,10 +260,17 @@ fun PlayerScreen(
         }
         val collected = ArrayList<DanmakuElem>()
         for (index in 1..segments) {
-            runCatching {
-                ServiceLocator.api.danmakuSegment(video.cid, video.id, index)
-            }.onSuccess { bytes ->
-                collected += DanmakuParser.parse(bytes)
+            val fromDisk = DanmakuStore.has(video.cid, index)
+            val cached = if (fromDisk) {
+                DanmakuStore.read(video.cid, index)
+            } else {
+                runCatching { ServiceLocator.api.danmakuSegment(video.cid, video.id, index) }
+                    .onSuccess { DanmakuStore.write(video.cid, index, it) }
+                    .getOrNull()
+            }
+            if (cached != null && cached.isNotEmpty()) {
+                collected += DanmakuParser.parse(cached)
+                if (fromDisk) danmakuFromCache = true
             }
             if (index == 1) danmakuItems = collected.toList()
         }
@@ -504,6 +515,8 @@ fun PlayerScreen(
                 playingFromCache = playingFromCache,
                 errorText = errorText,
                 isLandscape = isLandscape,
+                danmakuCount = danmakuItems.size,
+                danmakuFromCache = danmakuFromCache,
             )
         }
     }
@@ -515,6 +528,8 @@ private fun InfoPanel(
     playingFromCache: Boolean,
     errorText: String?,
     isLandscape: Boolean,
+    danmakuCount: Int,
+    danmakuFromCache: Boolean,
 ) {
     Column(
         modifier = Modifier
@@ -573,6 +588,18 @@ private fun InfoPanel(
                 modifier = Modifier.padding(top = 12.dp),
             )
         }
+
+        Text(
+            text = if (danmakuCount > 0) {
+                "弹幕 ${formatCount(danmakuCount.toLong())} 条" +
+                    if (danmakuFromCache) "（已缓存，可离线）" else ""
+            } else {
+                "暂无弹幕"
+            },
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(top = 8.dp),
+        )
 
         if (isLandscape) {
             Text(
