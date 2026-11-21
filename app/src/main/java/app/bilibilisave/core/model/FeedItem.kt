@@ -25,6 +25,7 @@ data class FeedItem(
     val owner: Owner? = null,
     val stat: Stat? = null,
     @SerialName("rcmd_reason") val rcmdReason: RcmdReason? = null,
+    @SerialName("track_id") val trackId: String? = null,
 ) {
     @Transient
     val cover: String? = pic?.let(::normalizeImageUrl)

@@ -8,6 +8,7 @@ import app.bilibilisave.core.net.BiliApiException
 import app.bilibilisave.di.ServiceLocator
 import app.bilibilisave.media.cache.CachedMeta
 import app.bilibilisave.media.cache.CachedMetaStore
+import app.bilibilisave.media.cache.DislikeStore
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -49,17 +50,18 @@ class FeedViewModel : ViewModel() {
                 api.recommend(freshIdx = cursor)
             }.onSuccess { items ->
                 cursor = 2
+                val visible = items.filterNot { DislikeStore.isBlocked(it.bvid, it.owner?.mid) }
                 _state.update {
                     it.copy(
-                        items = items,
+                        items = visible,
                         isLoading = false,
                         isRefreshing = false,
                         error = null,
-                        endReached = items.isEmpty(),
+                        endReached = visible.isEmpty(),
                     )
                 }
                 // Core feature: hand the head of the feed to WorkManager for background caching.
-                ServiceLocator.submitPrefetch(items)
+                ServiceLocator.submitPrefetch(visible)
             }.onFailure { error ->
                 // Offline / API down: fall back to what is already on disk so cached videos
                 // stay reachable instead of showing an empty error screen.
@@ -90,16 +92,18 @@ class FeedViewModel : ViewModel() {
             runCatching { api.recommend(freshIdx = cursor) }
                 .onSuccess { page ->
                     cursor += 1
+                    val visible = page.filterNot { DislikeStore.isBlocked(it.bvid, it.owner?.mid) }
                     _state.update {
-                        val merged = it.items + page.filterNot { item ->
+                        val merged = it.items + visible.filterNot { item ->
                             it.items.any { existing -> existing.bvid == item.bvid }
                         }
                         it.copy(
                             items = merged,
                             isLoadingMore = false,
-                            endReached = page.isEmpty(),
+                            endReached = visible.isEmpty(),
                         )
                     }
+                    ServiceLocator.submitPrefetch(visible)
                 }
                 .onFailure { error ->
                     _state.update { it.copy(isLoadingMore = false, error = error.toUserMessage()) }
@@ -112,6 +116,22 @@ class FeedViewModel : ViewModel() {
         this is BiliApiException && isLoginRequired -> "需要登录后使用"
         this is BiliApiException -> "接口错误 $code：${rawMessage ?: "未知"}"
         else -> message ?: "网络请求失败"
+    }
+
+    /**
+     * "Not interested" with similar-content semantics: locally blocks the uploader, hides all of
+     * their cards, and reports it to Bilibili so the server also stops recommending them.
+     */
+    fun blockSimilar(item: FeedItem) {
+        val mid = item.owner?.mid ?: 0L
+        item.bvid?.let { DislikeStore.blockVideo(it) }
+        if (mid > 0) DislikeStore.blockUploader(mid)
+        _state.update { state ->
+            state.copy(items = state.items.filterNot { it.owner?.mid == mid })
+        }
+        viewModelScope.launch {
+            runCatching { api.feedbackDislike(item.id, mid, item.trackId) }
+        }
     }
 }
 

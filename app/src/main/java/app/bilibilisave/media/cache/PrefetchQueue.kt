@@ -60,6 +60,8 @@ object PrefetchQueue {
                 if (CachedMetaStore.get(bvid) != null) return@forEachIndexed
                 // Watch-ahead queue: never spend disk on something already watched.
                 if (WatchHistory.isWatched(bvid)) return@forEachIndexed
+                // Never cache disliked videos or anything from a blocked uploader.
+                if (DislikeStore.isBlocked(bvid, item.owner?.mid)) return@forEachIndexed
                 if (pending.size >= MAX_SIZE) return@forEachIndexed
                 pending[bvid] = PrefetchJob(
                     bvid = bvid,

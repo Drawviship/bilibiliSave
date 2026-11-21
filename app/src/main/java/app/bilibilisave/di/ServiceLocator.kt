@@ -10,6 +10,7 @@ import app.bilibilisave.core.model.FeedItem
 import app.bilibilisave.data.BiliApi
 import app.bilibilisave.media.cache.CacheSettings
 import app.bilibilisave.media.cache.CachedMetaStore
+import app.bilibilisave.media.cache.DislikeStore
 import app.bilibilisave.media.cache.PrefetchQueue
 import app.bilibilisave.media.cache.PrefetchScheduler
 import app.bilibilisave.media.cache.VodCache
@@ -57,6 +58,7 @@ object ServiceLocator {
             VodCache.init(app, settings.quotaBytes)
             CachedMetaStore.init(app)
             WatchHistory.init(app)
+            DislikeStore.init(app)
             PrefetchQueue.init(app)
             initialized = true
         }

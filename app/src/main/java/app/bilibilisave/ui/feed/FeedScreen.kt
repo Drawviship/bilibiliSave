@@ -1,7 +1,9 @@
 package app.bilibilisave.ui.feed
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,18 +21,22 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -55,6 +61,7 @@ fun FeedScreen(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val gridState = rememberLazyGridState()
+    var dislikeTarget by remember { mutableStateOf<FeedItem?>(null) }
 
     val shouldLoadMore by remember {
         derivedStateOf {
@@ -115,7 +122,11 @@ fun FeedScreen(
                         modifier = Modifier.fillMaxSize(),
                     ) {
                         items(state.items, key = { it.bvid ?: it.id.toString() }) { item ->
-                            FeedCard(item = item, onClick = { onItemClick(item) })
+                            FeedCard(
+                                item = item,
+                                onClick = { onItemClick(item) },
+                                onLongClick = { dislikeTarget = item },
+                            )
                         }
 
                         if (state.isLoadingMore) {
@@ -150,11 +161,68 @@ fun FeedScreen(
             }
         }
     }
+
+    dislikeTarget?.let { target ->
+        DislikeDialog(
+            item = target,
+            onDismiss = { dislikeTarget = null },
+            onBlockSimilar = {
+                viewModel.blockSimilar(target)
+                dislikeTarget = null
+            },
+        )
+    }
 }
 
 @Composable
-private fun FeedCard(item: FeedItem, onClick: () -> Unit) {
-    Column(modifier = Modifier.clickable(onClick = onClick)) {
+private fun DislikeDialog(
+    item: FeedItem,
+    onDismiss: () -> Unit,
+    onBlockSimilar: () -> Unit,
+) {
+    val uploader = item.owner?.name.orEmpty().take(12)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("不感兴趣") },
+        text = {
+            Column {
+                Text(
+                    text = item.title.orEmpty(),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 12.sp,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "将减少「$uploader」及同类内容的推荐，并且不再对这类内容自动缓存。",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(top = 12.dp),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onBlockSimilar) { Text("不感兴趣") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun FeedCard(
+    item: FeedItem,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
+    Column(
+        modifier = Modifier.combinedClickable(
+            onClick = onClick,
+            onLongClick = onLongClick,
+        ),
+    ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()

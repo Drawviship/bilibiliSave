@@ -15,6 +15,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -31,6 +32,7 @@ import androidx.compose.ui.unit.sp
 import app.bilibilisave.BuildConfig
 import app.bilibilisave.di.ServiceLocator
 import app.bilibilisave.media.cache.CacheSettings
+import app.bilibilisave.media.cache.DislikeStore
 import app.bilibilisave.ui.formatBytes
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -43,6 +45,10 @@ fun SettingsScreen() {
     var maxDuration by remember { mutableIntStateOf(settings.maxDurationMinutes) }
     var quotaGb by remember { mutableIntStateOf(settings.quotaGb) }
     var deleteAfterWatch by remember { mutableStateOf(settings.deleteAfterWatch) }
+    var refreshTick by remember { mutableIntStateOf(0) }
+
+    @Suppress("UNUSED_EXPRESSION")
+    refreshTick
 
     Scaffold(
         topBar = {
@@ -137,6 +143,27 @@ fun SettingsScreen() {
                 fontSize = 12.sp,
                 modifier = Modifier.padding(top = 8.dp),
             )
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+            SectionTitle("不感兴趣")
+
+            InfoRow("已屏蔽视频", "${DislikeStore.videoCount()} 个")
+            InfoRow("已屏蔽 UP 主", "${DislikeStore.uploaderCount()} 个")
+            Text(
+                text = "在推荐页长按任意卡片可屏蔽该视频或该 UP 主；被屏蔽的内容不会出现在推荐流，也不会被自动缓存。",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+            TextButton(
+                onClick = {
+                    DislikeStore.clear()
+                    refreshTick++
+                },
+            ) {
+                Text("清空屏蔽列表", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+            }
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 

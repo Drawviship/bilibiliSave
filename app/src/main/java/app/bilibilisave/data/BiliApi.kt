@@ -171,6 +171,44 @@ class BiliApi(
         return parsed.data ?: throw BiliApiException(-1, "playurl returned no data")
     }
 
+    /**
+     * Reports "not interested" to Bilibili itself (`POST /x/web-interface/feedback/dislike`),
+     * the same call the PC web client makes. `reasonId=2` is "不想看此UP主", which is what
+     * actually suppresses *similar* recommendations server-side.
+     *
+     * Best effort: a failure here must never undo the local block.
+     */
+    suspend fun feedbackDislike(
+        aid: Long,
+        mid: Long,
+        trackId: String?,
+        reasonId: Int = REASON_UPLOADER,
+    ): Boolean {
+        val csrf = cookieJar["bili_jct"] ?: return false
+        if (aid <= 0) return false
+        val form = FormBody.Builder()
+            .add("app_id", "100")
+            .add("platform", "5")
+            .add("spmid", "333.1007.0.0")
+            .add("from_spmid", "")
+            .add("goto", "video")
+            .add("id", aid.toString())
+            .add("mid", if (mid > 0) mid.toString() else "0")
+            .add("track_id", trackId.orEmpty())
+            .add("feedback_page", "1")
+            .add("reason_id", reasonId.toString())
+            .add("csrf", csrf)
+            .build()
+        val request = Request.Builder()
+            .url("${BiliConstants.API_HOST}/x/web-interface/feedback/dislike")
+            .post(form)
+            .build()
+        return runCatching {
+            val body = client.newCall(request).await().use { it.body.string() }
+            BiliJson.decodeFromString<ApiResponse<kotlinx.serialization.json.JsonElement>>(body).code == 0
+        }.getOrDefault(false)
+    }
+
     private suspend inline fun <reified T> get(url: String): T {
         val request = Request.Builder().url(url).get().build()
         val body = client.newCall(request).await().use { response ->
@@ -184,5 +222,9 @@ class BiliApi(
 
     private companion object {
         const val TICKET_HMAC_KEY = "XgwSnGZ1p"
+
+        /** `reason_id` values used by the PC web "not interested" dialog. */
+        const val REASON_CONTENT = 1
+        const val REASON_UPLOADER = 2
     }
 }
