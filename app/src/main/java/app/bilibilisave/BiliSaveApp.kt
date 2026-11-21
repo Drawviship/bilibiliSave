@@ -13,6 +13,7 @@ class BiliSaveApp : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
         super.onCreate()
         ServiceLocator.init(this)
+        ServiceLocator.ensureBackgroundFill()
     }
 
     override fun newImageLoader(context: PlatformContext): ImageLoader =

@@ -70,6 +70,15 @@ object ServiceLocator {
         PrefetchScheduler.submit(appContext, items)
     }
 
+    /**
+     * Makes sure the background filler is running. Called from Application.onCreate so caching
+     * resumes on app start even when the queue is empty and the user has not refreshed yet.
+     */
+    fun ensureBackgroundFill() {
+        if (!initialized) return
+        PrefetchScheduler.ensureScheduled(appContext)
+    }
+
     /** True when the active network is Wi-Fi or otherwise unmetered. */
     fun isUnmetered(context: Context = appContext): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager

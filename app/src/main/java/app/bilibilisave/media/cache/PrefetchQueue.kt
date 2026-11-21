@@ -74,20 +74,53 @@ object PrefetchQueue {
         prefs.edit().putString(KEY_SOURCE, source).apply()
 
         val now = System.currentTimeMillis()
+        var skipCid = 0
+        var skipQueued = 0
+        var skipCached = 0
+        var skipWatched = 0
+        var skipDisliked = 0
+        var skipFull = 0
+        var skipTooLong = 0
+        var added = 0
         items.asSequence()
-            .filter { it.isVideo && it.cid > 0 }
-            .filter { it.durationSeconds in 1..maxDurationSeconds }
+            .filter { it.isVideo }
             .take(limit)
             .forEachIndexed { index, item ->
                 // The app feed has no bvid, so identity is bvid-or-"av{aid}".
                 val key = item.videoKey
-                if (pending.containsKey(key)) return@forEachIndexed
-                if (CachedMetaStore.get(key) != null) return@forEachIndexed
+                if (item.cid <= 0) {
+                    skipCid++
+                    return@forEachIndexed
+                }
+                // The app feed carries no duration (0 here). Treat unknown length as allowed,
+                // otherwise every app-source video is silently dropped from the queue.
+                if (item.durationSeconds > 0 && item.durationSeconds > maxDurationSeconds) {
+                    skipTooLong++
+                    return@forEachIndexed
+                }
+                if (pending.containsKey(key)) {
+                    skipQueued++
+                    return@forEachIndexed
+                }
+                if (CachedMetaStore.get(key) != null) {
+                    skipCached++
+                    return@forEachIndexed
+                }
                 // Watch-ahead queue: never spend disk on something already watched.
-                if (WatchHistory.isWatched(key)) return@forEachIndexed
+                if (WatchHistory.isWatched(key)) {
+                    skipWatched++
+                    return@forEachIndexed
+                }
                 // Never cache disliked videos or anything from a blocked uploader.
-                if (DislikeStore.isBlocked(key, item.owner?.mid)) return@forEachIndexed
-                if (pending.size >= MAX_SIZE) return@forEachIndexed
+                if (DislikeStore.isBlocked(key, item.owner?.mid)) {
+                    skipDisliked++
+                    return@forEachIndexed
+                }
+                if (pending.size >= MAX_SIZE) {
+                    skipFull++
+                    return@forEachIndexed
+                }
+                added++
                 pending[key] = PrefetchJob(
                     bvid = key,
                     cid = item.cid,
@@ -100,6 +133,12 @@ object PrefetchQueue {
                     source = source,
                 )
             }
+        android.util.Log.i(
+            "PrefetchQueue",
+            "submit added=$added cid0=$skipCid tooLong=$skipTooLong inQueue=$skipQueued " +
+                "cached=$skipCached watched=$skipWatched disliked=$skipDisliked full=$skipFull " +
+                "total=${pending.size}",
+        )
         persist(context)
     }
 

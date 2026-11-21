@@ -50,7 +50,8 @@ object PrefetchEngine {
                     title = job.title,
                     cover = job.cover,
                     upName = job.upName,
-                    duration = job.duration,
+                    // The app feed has no duration; fall back to what playurl reports.
+                    duration = if (job.duration > 0) job.duration else info.timelength / 1000,
                     videoUrl = video.url,
                     videoKey = videoKey,
                     audioUrl = audio?.url,
