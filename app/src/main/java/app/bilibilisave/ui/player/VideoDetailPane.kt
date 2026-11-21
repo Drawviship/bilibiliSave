@@ -45,6 +45,7 @@ import app.bilibilisave.core.model.Comment
 import app.bilibilisave.core.model.FeedItem
 import app.bilibilisave.core.model.VideoDetail
 import app.bilibilisave.core.model.formatCount
+import app.bilibilisave.media.cache.AvatarStore
 import coil3.compose.AsyncImage
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -151,6 +152,24 @@ fun IntroPane(
             val upName = detail?.owner?.name ?: video.owner?.name.orEmpty()
             val upMid = detail?.owner?.mid?.takeIf { it > 0 } ?: video.owner?.mid ?: 0L
             val upFace = detail?.owner?.face ?: video.owner?.face
+            // The uploader's avatar is cached on disk by the prefetcher, so it is still there
+            // when the video is played offline.
+            val cachedUpAvatar = remember(upMid) {
+                if (upMid > 0) AvatarStore.read(upMid) else null
+            }
+            if (upMid > 0) {
+                AsyncImage(
+                    model = cachedUpAvatar ?: upFace,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                        .clickable { onOpenSpace(upMid, upName, upFace) },
+                )
+                Spacer(Modifier.width(6.dp))
+            }
             Text(
                 text = upName,
                 color = MaterialTheme.colorScheme.primary,

@@ -814,19 +814,20 @@ fun PlayerScreen(
         }
 
         if (!fullscreenActive) {
+            val pagerState = rememberPagerState(pageCount = { PlayerTab.entries.size })
             VideoTabRow(
                 selected = selectedTab,
                 commentCount = if (commentTotal > 0) commentTotal else comments.size,
-                onSelect = { selectedTab = it },
+                onSelect = { tab ->
+                    selectedTab = tab
+                    scope.launch { pagerState.animateScrollToPage(tab.ordinal) }
+                },
             )
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
 
-            val pagerState = rememberPagerState(pageCount = { PlayerTab.entries.size })
-            // Two-way sync: tapping a tab scrolls the pager, swiping the pager selects the tab.
-            LaunchedEffect(selectedTab) {
-                val target = selectedTab.ordinal
-                if (pagerState.currentPage != target) pagerState.animateScrollToPage(target)
-            }
+            // One-way sync only: the pager is the source of truth while swiping, and tapping a
+            // tab scrolls it. Driving `animateScrollToPage` from `selectedTab` as well made the
+            // two fight each other and left the pager stranded between pages.
             LaunchedEffect(pagerState) {
                 snapshotFlow { pagerState.currentPage }.collect { page ->
                     val tab = PlayerTab.entries.getOrNull(page) ?: return@collect

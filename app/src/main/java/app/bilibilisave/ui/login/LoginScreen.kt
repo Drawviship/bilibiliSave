@@ -2,6 +2,7 @@ package app.bilibilisave.ui.login
 
 import android.graphics.Bitmap
 import android.util.Log
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -78,6 +79,9 @@ fun LoginScreen(
     onBack: () -> Unit,
     onLoggedIn: () -> Unit,
 ) {
+    // Same reason as the space screen: keep the system back button inside the app.
+    BackHandler(onBack = onBack)
+
     val api = ServiceLocator.api
     var phase by remember { mutableStateOf(QrLoginPhase.LOADING) }
     var qrBitmap by remember { mutableStateOf<ImageBitmap?>(null) }

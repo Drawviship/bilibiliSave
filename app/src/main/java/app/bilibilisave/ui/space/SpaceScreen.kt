@@ -1,5 +1,6 @@
 package app.bilibilisave.ui.space
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -64,6 +65,9 @@ fun SpaceScreen(
     onBack: () -> Unit,
     onOpenVideo: (SpaceVideo) -> Unit,
 ) {
+    // Without this the system back button falls through to the Activity and exits the app.
+    BackHandler(onBack = onBack)
+
     var videos by remember { mutableStateOf<List<SpaceVideo>>(emptyList()) }
     var follower by remember { mutableStateOf(0L) }
     var loading by remember { mutableStateOf(true) }
