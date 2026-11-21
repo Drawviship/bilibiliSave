@@ -31,10 +31,10 @@ private const val SCROLL_DURATION_MS = 8000L
 /** How long a top/bottom pinned comment stays. */
 private const val PINNED_DURATION_MS = 4500L
 
-/** Fraction of the player height usable by scrolling comments (keeps the center clear). */
-private const val SCROLL_AREA_RATIO = 0.72f
+/** Fraction of the usable player height taken by scrolling comments. */
+private const val SCROLL_AREA_RATIO = 0.9f
 
-private const val LANE_SPACING_RATIO = 1.5f
+private const val LANE_SPACING_RATIO = 1.35f
 
 /** Fraction of the player height left free at the top (keeps comments off the control bar). */
 private const val TOP_INSET_RATIO = 0.07f
@@ -56,6 +56,12 @@ fun DanmakuOverlay(
     positionProvider: () -> Long,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    /**
+     * Height of the system status bar / display cutout in pixels. The video is drawn under them
+     * (immersive), so the first lane has to start below them or comments vanish behind the
+     * punch-hole camera.
+     */
+    topInsetPx: Float = 0f,
 ) {
     if (!enabled || items.isEmpty()) return
 
@@ -66,11 +72,14 @@ fun DanmakuOverlay(
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val widthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
         val heightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+        // Keep the first lane clear of the status bar / punch-hole, the same way Bilibili
+        // offsets its own danmaku layer instead of drawing at y = 0.
+        val topInset = maxOf(topInsetPx, heightPx * TOP_INSET_RATIO)
 
         // Lane assignment only needs a rough text width, so an estimate keeps it O(n) and lets
         // the actual measurement happen lazily during drawing (cached inside the measurer).
-        val prepared = remember(items, widthPx, heightPx) {
-            assignLanes(items, widthPx, heightPx, densityScale)
+        val prepared = remember(items, widthPx, heightPx, topInset) {
+            assignLanes(items, widthPx, heightPx, densityScale, topInset)
         }
 
         LaunchedEffect(items) {
@@ -81,11 +90,14 @@ fun DanmakuOverlay(
         }
 
         val now = positionMs
-        // Keep the first lane clear of the top control bar, the same way Bilibili offsets its
-        // own danmaku layer instead of drawing at y = 0.
-        val topInsetPx = heightPx * TOP_INSET_RATIO
         Canvas(modifier = Modifier.fillMaxSize()) {
-            for (entry in prepared) {
+            // Only walk the comments inside the current time window. A densely commented video
+            // has thousands of entries; iterating all of them every frame is what made playback
+            // stutter once cached videos started loading their full danmaku set.
+            val from = lowerBound(prepared, now - WINDOW_MS)
+            val to = lowerBound(prepared, now + 1L)
+            for (index in from until to) {
+                val entry = prepared[index]
                 val elapsed = now - entry.elem.progressMs
                 if (elapsed < 0) continue
 
@@ -94,7 +106,7 @@ fun DanmakuOverlay(
                     val layout = measure(measurer, entry.elem, entry.textSizeSp)
                     val x = (widthPx - layout.size.width) / 2f
                     val y = if (entry.elem.isTop) {
-                        topInsetPx + entry.lane * entry.laneHeightPx
+                        topInset + entry.lane * entry.laneHeightPx
                     } else {
                         heightPx - (entry.lane + 1) * entry.laneHeightPx
                     }
@@ -105,7 +117,7 @@ fun DanmakuOverlay(
                     val travel = widthPx + layout.size.width
                     val progress = elapsed.toFloat() / SCROLL_DURATION_MS
                     val x = widthPx - progress * travel
-                    val y = topInsetPx + entry.lane * entry.laneHeightPx
+                    val y = topInset + entry.lane * entry.laneHeightPx
                     if (x + layout.size.width < 0f) continue
                     drawComment(layout, x, y)
                 }
@@ -144,16 +156,59 @@ private class PreparedComment(
     val isPinned: Boolean get() = elem.isTop || elem.isBottom
 }
 
+/** Anything older than a full scroll duration can no longer be on screen. */
+private val WINDOW_MS = maxOf(SCROLL_DURATION_MS, PINNED_DURATION_MS)
+
 /**
- * Greedy lane packing: every comment takes the first lane that has been free long enough,
- * falling back to the lane that frees up earliest. Lane spacing is derived from the font size
- * so comments never overlap vertically.
+ * First index whose `progressMs >= timeMs`. [list] is sorted by `progressMs`, so this turns the
+ * per-frame draw into a bounded slice instead of a full scan.
+ */
+private fun lowerBound(list: List<PreparedComment>, timeMs: Long): Int {
+    var low = 0
+    var high = list.size
+    while (low < high) {
+        val mid = (low + high) ushr 1
+        if (list[mid].elem.progressMs < timeMs) low = mid + 1 else high = mid
+    }
+    return low
+}
+
+/**
+ * One horizontal track of scrolling comments.
+ *
+ * The "is it free again" test is the classic no-overshoot condition: a new comment must not
+ * catch up with the previous one before *that* one leaves the screen. With a fixed screen width
+ * `W`, duration `T`, previous width `w1` and new width `w2`, the previous comment needs
+ * `T * w2 / (W + w1)` milliseconds of head start. Using the *new* width in the numerator is what
+ * stops long comments from rear-ending short ones (a constant gap cannot).
+ */
+private class Lane {
+    private var lastStartMs = Long.MIN_VALUE
+    private var lastWidthPx = 0f
+
+    fun freeAt(newWidthPx: Float, screenWidthPx: Float, durationMs: Long): Long {
+        if (lastWidthPx <= 0f) return Long.MIN_VALUE
+        val needed = durationMs * newWidthPx / (screenWidthPx + lastWidthPx)
+        return lastStartMs + needed.toLong()
+    }
+
+    fun occupy(startMs: Long, widthPx: Float) {
+        lastStartMs = startMs
+        lastWidthPx = widthPx
+    }
+}
+
+/**
+ * Greedy lane packing: every comment takes the first lane it cannot collide in, and is dropped
+ * when all lanes are busy. Dropping is deliberate — a densely commented video has thousands of
+ * entries, and stacking them on top of each other is unreadable.
  */
 private fun assignLanes(
     items: List<DanmakuElem>,
     widthPx: Float,
     heightPx: Float,
     densityScale: Float,
+    topInsetPx: Float,
 ): List<PreparedComment> {
     val renderable = items.filter { it.isRenderable }.sortedBy { it.progressMs }
     if (renderable.isEmpty()) return emptyList()
@@ -162,10 +217,13 @@ private fun assignLanes(
     val baseTextPx = baseTextSp * densityScale
     val laneHeightPx = baseTextPx * LANE_SPACING_RATIO
 
-    val scrollLaneCount = ((heightPx * SCROLL_AREA_RATIO) / laneHeightPx).toInt().coerceIn(1, 14)
+    val usableHeight = (heightPx - topInsetPx).coerceAtLeast(laneHeightPx)
+    val scrollLaneCount = ((usableHeight * SCROLL_AREA_RATIO) / laneHeightPx)
+        .toInt()
+        .coerceIn(1, 18)
     val pinnedLaneCount = 4
 
-    val scrollFreeAt = LongArray(scrollLaneCount) { Long.MIN_VALUE }
+    val scrollLanes = Array(scrollLaneCount) { Lane() }
     val topFreeAt = LongArray(pinnedLaneCount) { Long.MIN_VALUE }
     val bottomFreeAt = LongArray(pinnedLaneCount) { Long.MIN_VALUE }
 
@@ -176,19 +234,16 @@ private fun assignLanes(
         if (elem.isScrolling) {
             // Rough width estimate: CJK glyphs are ~1em wide, latin ~0.55em.
             val estimatedWidth = estimateWidth(elem.content, textSizeSp * densityScale)
-            val gapMs = (SCROLL_DURATION_MS * estimatedWidth / (widthPx + estimatedWidth))
-                .toLong()
-                .coerceAtLeast(1200L)
-            val lane = scrollFreeAt.indexOfFirst { it <= elem.progressMs }
-                .takeIf { it >= 0 }
-                ?: scrollFreeAt.indices.minByOrNull { scrollFreeAt[it] }!!
-            scrollFreeAt[lane] = elem.progressMs + gapMs
+            val lane = scrollLanes.indexOfFirst {
+                it.freeAt(estimatedWidth, widthPx, SCROLL_DURATION_MS) <= elem.progressMs
+            }
+            if (lane < 0) continue
+            scrollLanes[lane].occupy(elem.progressMs, estimatedWidth)
             result += PreparedComment(elem, lane, laneHeightPx, textSizeSp)
         } else {
             val freeAt = if (elem.isTop) topFreeAt else bottomFreeAt
             val lane = freeAt.indexOfFirst { it <= elem.progressMs }
-                .takeIf { it >= 0 }
-                ?: freeAt.indices.minByOrNull { freeAt[it] }!!
+            if (lane < 0) continue
             freeAt[lane] = elem.progressMs + PINNED_DURATION_MS
             result += PreparedComment(elem, lane, laneHeightPx, textSizeSp)
         }
@@ -204,5 +259,8 @@ private fun estimateWidth(content: String, textSizePx: Float): Float {
     return width
 }
 
-/** Base danmaku font size in sp, matching Bilibili's own default. */
-private const val BASE_TEXT_SP = 15f
+/**
+ * Base danmaku font size in sp. 12sp at 1080p is roughly the 26-30px Bilibili uses; going larger
+ * cuts the number of lanes enough that dense videos turn into a wall of dropped comments.
+ */
+private const val BASE_TEXT_SP = 12f

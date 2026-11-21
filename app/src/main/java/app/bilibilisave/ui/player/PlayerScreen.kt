@@ -4,7 +4,6 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
-import android.content.res.Configuration
 import android.media.AudioManager
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
@@ -12,16 +11,26 @@ import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -36,12 +45,14 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -66,8 +77,10 @@ import app.bilibilisave.media.cache.CachedMetaStore
 import app.bilibilisave.media.cache.DanmakuStore
 import app.bilibilisave.media.cache.VodCache
 import app.bilibilisave.media.cache.WatchHistory
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
@@ -95,7 +108,6 @@ fun PlayerScreen(
     val activity = remember(context) { context.findActivity() }
     val scope = rememberCoroutineScope()
     val view = LocalView.current
-    val configuration = LocalConfiguration.current
 
     val exoPlayer = remember {
         ExoPlayer.Builder(context).build().apply {
@@ -112,7 +124,6 @@ fun PlayerScreen(
     var controlsVisible by remember { mutableStateOf(true) }
     var positionMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(0L) }
-    var bufferedMs by remember { mutableLongStateOf(0L) }
     var isPlaying by remember { mutableStateOf(true) }
     var scrubbing by remember { mutableStateOf(false) }
     var scrubTargetMs by remember { mutableLongStateOf(0L) }
@@ -133,11 +144,31 @@ fun PlayerScreen(
 
     val videoKey = video.videoKey
 
-    // --- orientation / system bars / keep-screen-on -------------------------------------
+    // The player draws edge-to-edge, so the status bar and the punch-hole camera sit on top of
+    // the window. The layout reserves a matching black strip above the video instead of drawing
+    // content underneath them.
+    val density = LocalDensity.current
+    val topSystemInsetPx = with(density) {
+        maxOf(
+            WindowInsets.statusBars.getTop(this),
+            WindowInsets.displayCutout.getTop(this),
+        ).toFloat()
+    }
+
+    // The strip above the video is black, so the status bar icons must switch to light for the
+    // duration of this screen and go back to the theme's dark icons afterwards.
     DisposableEffect(Unit) {
         activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val controller = activity?.let {
+            WindowCompat.getInsetsController(it.window, it.window.decorView)
+        }
+        val previousLightStatusBars = controller?.isAppearanceLightStatusBars
+        controller?.isAppearanceLightStatusBars = false
         onDispose {
             activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (previousLightStatusBars != null) {
+                controller.isAppearanceLightStatusBars = previousLightStatusBars
+            }
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             activity?.let { act ->
                 WindowCompat.getInsetsController(act.window, act.window.decorView)
@@ -192,6 +223,33 @@ fun PlayerScreen(
         }
         isLoading = true
         errorText = null
+
+        // A complete cache hit needs no network at all. Asking for a fresh `playurl` first made
+        // offline playback wait for a connect timeout before falling back to the local copy —
+        // which is exactly the "cached videos open slowly when offline" symptom.
+        val cachedMeta = CachedMetaStore.get(videoKey)
+        val canPlayLocal = cachedMeta != null && qn == 127 &&
+            withContext(Dispatchers.IO) { VodCache.isFullyCached(cachedMeta) }
+        if (cachedMeta != null && canPlayLocal) {
+            val localSource = VodCache.buildMediaSourceFromMeta(cachedMeta, ServiceLocator.httpClient)
+            if (localSource != null) {
+                exoPlayer.setMediaSource(localSource)
+                exoPlayer.prepare()
+                val resumeAt = seekToMs ?: resumePositionMs(videoKey, cachedMeta.duration * 1000)
+                if (resumeAt > 0) exoPlayer.seekTo(resumeAt)
+                exoPlayer.setPlaybackSpeed(speed)
+                exoPlayer.playWhenReady = autoPlay
+                playingFromCache = true
+                isLoading = false
+                WatchHistory.markWatched(
+                    videoKey,
+                    progressMs = 0,
+                    durationMs = video.durationSeconds * 1000,
+                )
+                return
+            }
+        }
+
         runCatching { ServiceLocator.api.playUrl(videoKey, video.cid, qn) }
             .onSuccess { info ->
                 currentPlayInfo = info
@@ -211,7 +269,7 @@ fun PlayerScreen(
                 } else {
                     exoPlayer.setMediaSource(source)
                     exoPlayer.prepare()
-                    val resumeAt = seekToMs ?: resumePositionMs(videoKey, info)
+                    val resumeAt = seekToMs ?: resumePositionMs(videoKey, info.timelength)
                     if (resumeAt > 0) exoPlayer.seekTo(resumeAt)
                     exoPlayer.setPlaybackSpeed(speed)
                     exoPlayer.playWhenReady = autoPlay
@@ -229,7 +287,8 @@ fun PlayerScreen(
                 if (cachedSource != null) {
                     exoPlayer.setMediaSource(cachedSource)
                     exoPlayer.prepare()
-                    val resumeAt = seekToMs ?: (WatchHistory.get(videoKey)?.progressMs ?: 0L)
+                    val resumeAt = seekToMs
+                        ?: resumePositionMs(videoKey, meta.duration * 1000)
                     if (resumeAt > 0) exoPlayer.seekTo(resumeAt)
                     exoPlayer.setPlaybackSpeed(speed)
                     exoPlayer.playWhenReady = autoPlay
@@ -247,6 +306,10 @@ fun PlayerScreen(
 
     // Danmaku: prefer the on-disk copy written by the prefetcher, so a cached video plays with
     // its comments even in airplane mode. Segments are 6 minutes each.
+    //
+    // Every segment is read, fetched and parsed on Dispatchers.IO. A densely commented video has
+    // thousands of entries, and doing that work on the main thread is what made opening a cached
+    // video feel slow once danmaku caching was added.
     LaunchedEffect(videoKey, video.cid) {
         if (video.cid <= 0) return@LaunchedEffect
         val durationSec = video.durationSeconds.takeIf { it > 0 }
@@ -259,22 +322,37 @@ fun PlayerScreen(
             2
         }
         val collected = ArrayList<DanmakuElem>()
+        // When the video itself is fully cached we are on the offline path: never block on a
+        // danmaku request that would just sit in a connect timeout. Whatever the prefetcher
+        // stored is what the user gets.
+        val offlineOnly = CachedMetaStore.get(videoKey)?.let { meta ->
+            withContext(Dispatchers.IO) { VodCache.isFullyCached(meta) }
+        } == true
         for (index in 1..segments) {
-            val fromDisk = DanmakuStore.has(video.cid, index)
-            val cached = if (fromDisk) {
-                DanmakuStore.read(video.cid, index)
-            } else {
-                runCatching { ServiceLocator.api.danmakuSegment(video.cid, video.id, index) }
-                    .onSuccess { DanmakuStore.write(video.cid, index, it) }
-                    .getOrNull()
+            val result = withContext(Dispatchers.IO) {
+                val onDisk = DanmakuStore.has(video.cid, index)
+                val bytes = when {
+                    onDisk -> DanmakuStore.read(video.cid, index)
+                    offlineOnly -> null
+                    else -> runCatching {
+                        ServiceLocator.api.danmakuSegment(video.cid, video.id, index)
+                    }.onSuccess {
+                        DanmakuStore.write(video.cid, index, it)
+                    }.getOrNull()
+                }
+                val parsed = if (bytes != null && bytes.isNotEmpty()) {
+                    DanmakuParser.parse(bytes)
+                } else {
+                    emptyList()
+                }
+                onDisk to parsed
             }
-            if (cached != null && cached.isNotEmpty()) {
-                collected += DanmakuParser.parse(cached)
-                if (fromDisk) danmakuFromCache = true
+            if (result.second.isNotEmpty()) {
+                collected += result.second
+                danmakuItems = collected.toList()
+                if (result.first) danmakuFromCache = true
             }
-            if (index == 1) danmakuItems = collected.toList()
         }
-        danmakuItems = collected
     }
 
     // --- UI ticker -----------------------------------------------------------------------
@@ -286,7 +364,6 @@ fun PlayerScreen(
                 if (duration > 0) durationMs = duration
                 positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
             }
-            bufferedMs = exoPlayer.bufferedPosition
             isPlaying = exoPlayer.isPlaying
         }
     }
@@ -333,7 +410,6 @@ fun PlayerScreen(
     }
 
     // --- layout --------------------------------------------------------------------------
-    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     val fullscreenActive = isFullscreen
 
     Column(
@@ -341,6 +417,18 @@ fun PlayerScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
     ) {
+        // The status bar and the punch-hole camera get their own black strip above the video.
+        // The video keeps a clean 16:9 rectangle below it: nothing is hidden behind the cutout,
+        // and the strip is the same black as the player so it reads as part of the video.
+        if (!fullscreenActive) {
+            Spacer(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(with(density) { topSystemInsetPx.toDp() })
+                    .background(Color.Black),
+            )
+        }
+
         Box(
             modifier = if (fullscreenActive) {
                 Modifier.fillMaxSize()
@@ -365,6 +453,7 @@ fun PlayerScreen(
                 items = danmakuItems,
                 positionProvider = { exoPlayer.currentPosition },
                 enabled = danmakuEnabled,
+                topInsetPx = 0f,
             )
 
             // Gesture surface sits below the controls so buttons still win the touch.
@@ -458,24 +547,35 @@ fun PlayerScreen(
                 PlayerTopBar(
                     title = video.title.orEmpty(),
                     onBack = { if (isFullscreen) isFullscreen = false else onBack() },
-                    modifier = Modifier.align(Alignment.TopCenter),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        // Portrait already sits below the status bar strip; landscape fullscreen
+                        // keeps the punch-hole on one side and still needs the inset.
+                        .then(
+                            if (isFullscreen) {
+                                Modifier.windowInsetsPadding(WindowInsets.displayCutout)
+                            } else {
+                                Modifier
+                            },
+                        ),
                 )
                 PlayerBottomBar(
                     isPlaying = isPlaying,
                     positionMs = if (scrubbing) scrubTargetMs else positionMs,
                     durationMs = durationMs,
-                    bufferedMs = bufferedMs,
                     isFullscreen = isFullscreen,
                     danmakuEnabled = danmakuEnabled,
                     qualityLabel = qualities.getOrNull(selectedQualityIndex).orEmpty(),
                     speed = speed,
                     qualities = qualities,
                     selectedQualityIndex = selectedQualityIndex,
-                    scrubbing = scrubbing,
                     onScrub = { fraction ->
                         scrubbing = true
                         val duration = durationMs.coerceAtLeast(1L)
                         scrubTargetMs = (fraction * duration).roundToLong()
+                        // The old "拖动以跳转" line stole a whole row from the control bar;
+                        // the same information goes to the centre hint bubble instead.
+                        gestureHint = "${formatPlayTime(scrubTargetMs)} / ${formatPlayTime(duration)}"
                     },
                     onScrubEnd = {
                         exoPlayer.seekTo(scrubTargetMs)
@@ -504,7 +604,17 @@ fun PlayerScreen(
                         speed = value
                         exoPlayer.setPlaybackSpeed(value)
                     },
-                    modifier = Modifier.align(Alignment.BottomCenter),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        // Landscape fullscreen keeps the punch-hole on one side; the bar has to
+                        // stay out of it.
+                        .then(
+                            if (isFullscreen) {
+                                Modifier.windowInsetsPadding(WindowInsets.displayCutout)
+                            } else {
+                                Modifier
+                            },
+                        ),
                 )
             }
         }
@@ -514,7 +624,6 @@ fun PlayerScreen(
                 video = video,
                 playingFromCache = playingFromCache,
                 errorText = errorText,
-                isLandscape = isLandscape,
                 danmakuCount = danmakuItems.size,
                 danmakuFromCache = danmakuFromCache,
             )
@@ -522,12 +631,18 @@ fun PlayerScreen(
     }
 }
 
+/**
+ * Everything below the video, kept tight on purpose.
+ *
+ * Bilibili's own player puts a single tab row under the video; there is no room here for a
+ * three-line header plus a paragraph of gesture instructions, which is what previously pushed
+ * the page into a wall of empty space.
+ */
 @Composable
 private fun InfoPanel(
     video: FeedItem,
     playingFromCache: Boolean,
     errorText: String?,
-    isLandscape: Boolean,
     danmakuCount: Int,
     danmakuFromCache: Boolean,
 ) {
@@ -535,39 +650,55 @@ private fun InfoPanel(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .navigationBarsPadding()
+            .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
         Text(
             text = video.title.orEmpty(),
             color = MaterialTheme.colorScheme.onBackground,
-            style = MaterialTheme.typography.titleMedium,
+            fontSize = 15.sp,
+            lineHeight = 20.sp,
             fontWeight = FontWeight.Bold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
 
         Row(
-            modifier = Modifier.padding(top = 8.dp),
+            modifier = Modifier.padding(top = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = video.owner?.name.orEmpty(),
                 color = MaterialTheme.colorScheme.primary,
-                style = MaterialTheme.typography.bodyMedium,
+                fontSize = 12.sp,
             )
             val views = video.stat?.view ?: 0
             if (views > 0) {
                 Text(
                     text = " · ${formatCount(views)}播放",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 12.sp,
+                    fontSize = 11.sp,
                 )
             }
-            val danmaku = video.stat?.danmaku ?: 0
-            if (danmaku > 0) {
-                Text(
-                    text = " · ${formatCount(danmaku)}弹幕",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 12.sp,
-                )
+        }
+
+        HorizontalDivider(
+            modifier = Modifier.padding(top = 10.dp),
+            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f),
+        )
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            StatChip(if (danmakuCount > 0) "弹幕 ${formatCount(danmakuCount.toLong())}" else "无弹幕")
+            if (playingFromCache) {
+                // "Playing from cache" is not the same as "offline": the cache is preferred even
+                // when a network is available, because it starts instantly.
+                StatChip(if (danmakuFromCache) "离线可看" else "本地缓存")
             }
         }
 
@@ -575,48 +706,31 @@ private fun InfoPanel(
             Text(
                 text = message,
                 color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier.padding(top = 16.dp),
-            )
-        }
-
-        if (playingFromCache) {
-            Text(
-                text = "离线播放：正在读取本地缓存",
-                color = MaterialTheme.colorScheme.primary,
-                style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.padding(top = 12.dp),
+                fontSize = 12.sp,
+                modifier = Modifier.padding(top = 10.dp),
             )
         }
 
         Text(
-            text = if (danmakuCount > 0) {
-                "弹幕 ${formatCount(danmakuCount.toLong())} 条" +
-                    if (danmakuFromCache) "（已缓存，可离线）" else ""
-            } else {
-                "暂无弹幕"
-            },
+            text = "手势：左半屏上下滑调亮度 · 右半屏调音量 · 横滑拖进度 · 双击暂停",
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            style = MaterialTheme.typography.bodySmall,
-            modifier = Modifier.padding(top = 8.dp),
-        )
-
-        if (isLandscape) {
-            Text(
-                text = "横屏进入全屏播放",
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontSize = 11.sp,
-                modifier = Modifier.padding(top = 8.dp),
-            )
-        }
-
-        Text(
-            text = "手势：左右半屏上下滑分别调亮度和音量，横向滑动拖进度；单击显隐控制栏，双击暂停/继续。",
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            style = MaterialTheme.typography.bodySmall,
-            modifier = Modifier.padding(top = 20.dp),
+            fontSize = 10.sp,
+            modifier = Modifier.padding(top = 14.dp, bottom = 16.dp),
         )
     }
+}
+
+@Composable
+private fun StatChip(text: String) {
+    Text(
+        text = text,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        fontSize = 10.sp,
+        modifier = Modifier
+            .clip(RoundedCornerShape(4.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
+            .padding(horizontal = 6.dp, vertical = 3.dp),
+    )
 }
 
 private enum class GestureMode { NONE, SEEK, BRIGHTNESS, VOLUME }
@@ -625,9 +739,9 @@ private enum class GestureMode { NONE, SEEK, BRIGHTNESS, VOLUME }
  * Resume position for a fresh playback: the saved progress, but only when it is meaningfully
  * into the video and not already at the end (a finished video should restart).
  */
-private fun resumePositionMs(videoKey: String, info: PlayInfo): Long {
+private fun resumePositionMs(videoKey: String, durationMs: Long): Long {
     val saved = WatchHistory.get(videoKey) ?: return 0L
-    val duration = info.timelength.takeIf { it > 0 } ?: saved.durationMs
+    val duration = durationMs.takeIf { it > 0 } ?: saved.durationMs
     if (saved.progressMs < RESUME_MIN_MS) return 0L
     if (duration > 0 && saved.progressMs >= duration * 0.95f) return 0L
     return saved.progressMs

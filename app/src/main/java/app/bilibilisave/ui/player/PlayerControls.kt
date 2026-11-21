@@ -107,14 +107,12 @@ fun PlayerBottomBar(
     isPlaying: Boolean,
     positionMs: Long,
     durationMs: Long,
-    bufferedMs: Long,
     isFullscreen: Boolean,
     danmakuEnabled: Boolean,
     qualityLabel: String,
     speed: Float,
     qualities: List<String>,
     selectedQualityIndex: Int,
-    scrubbing: Boolean,
     onScrub: (Float) -> Unit,
     onScrubEnd: () -> Unit,
     onPlayPause: () -> Unit,
@@ -135,7 +133,7 @@ fun PlayerBottomBar(
             // Swallow taps on the bar's empty areas so they cannot fall through to the gesture
             // surface underneath and be mistaken for a double-tap (play/pause).
             .pointerInput(Unit) { detectTapGestures(onTap = {}) }
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .padding(horizontal = 8.dp),
     ) {
         val safeDuration = durationMs.coerceAtLeast(1L)
         Slider(
@@ -149,13 +147,12 @@ fun PlayerBottomBar(
             ),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(24.dp),
+                .height(20.dp),
         )
 
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             GlyphButton(
                 glyph = if (isPlaying) PlayerGlyph.PAUSE else PlayerGlyph.PLAY,
@@ -164,9 +161,9 @@ fun PlayerBottomBar(
 
             Text(
                 text = "${formatPlayTime(positionMs)} / ${formatPlayTime(durationMs)}",
-                color = Color.White.copy(alpha = 0.9f),
+                color = Color.White.copy(alpha = 0.92f),
                 fontSize = 11.sp,
-                modifier = Modifier.padding(horizontal = 4.dp),
+                modifier = Modifier.padding(start = 2.dp),
             )
 
             Box(modifier = Modifier.weight(1f))
@@ -189,22 +186,6 @@ fun PlayerBottomBar(
             GlyphButton(
                 glyph = if (isFullscreen) PlayerGlyph.EXIT_FULLSCREEN else PlayerGlyph.FULLSCREEN,
                 onClick = onToggleFullscreen,
-            )
-        }
-
-        if (scrubbing) {
-            Text(
-                text = "拖动以跳转 · ${formatPlayTime(positionMs)}",
-                color = Color.White,
-                fontSize = 11.sp,
-                modifier = Modifier.padding(start = 4.dp, top = 2.dp),
-            )
-        } else if (bufferedMs > positionMs) {
-            Text(
-                text = "已缓冲 ${formatPlayTime(bufferedMs)}",
-                color = Color.White.copy(alpha = 0.6f),
-                fontSize = 10.sp,
-                modifier = Modifier.padding(start = 4.dp, top = 2.dp),
             )
         }
     }

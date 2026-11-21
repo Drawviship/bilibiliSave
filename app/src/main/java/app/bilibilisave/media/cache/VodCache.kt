@@ -74,8 +74,27 @@ object VodCache {
         runCatching { cache.removeResource(key) }
     }
 
-    fun hasKey(key: String): Boolean =
-        initialized && runCatching { cache.isCached(key, 0, Long.MAX_VALUE) }.getOrDefault(false)
+    /**
+     * True when *any* bytes of this track are on disk.
+     *
+     * Deliberately not `cache.isCached(key, 0, Long.MAX_VALUE)`: that compares the cached byte
+     * count against the *requested* length, and `Long.MAX_VALUE` can never be satisfied — it
+     * silently answered `false` for every complete download.
+     */
+    fun hasKey(key: String): Boolean = cachedBytes(key) > 0
+
+    /**
+     * True when every byte of every track of [meta] is on disk.
+     *
+     * Playback uses this to skip the `playurl` round-trip entirely: a fully cached video needs no
+     * network, and asking for a fresh manifest first is what made offline playback wait for a
+     * connect timeout before falling back.
+     *
+     * `CachedMeta` is only written after [downloadTrack] returned successfully, so its presence
+     * already implies a complete download; the byte check guards against a wiped cache directory.
+     */
+    fun isFullyCached(meta: CachedMeta): Boolean =
+        cachedBytes(meta.videoKey) > 0 && (meta.audioKey == null || cachedBytes(meta.audioKey) > 0)
 
     /** Bytes already on disk for one track key. */
     fun cachedBytes(key: String): Long =
