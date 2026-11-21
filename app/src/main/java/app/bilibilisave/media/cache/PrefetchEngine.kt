@@ -158,10 +158,33 @@ object PrefetchEngine {
         }
 
         val oid = detail.aid.takeIf { it > 0 } ?: return
+        // Remember the aid with the cache entry: offline, a BV-keyed video has no other way to
+        // recover it and the comment tab would be unusable.
+        CachedMetaStore.updateAid(videoKey, oid)
         val feed = runCatching { api.comments(oid, page = 1) }.getOrNull() ?: return
         CommentStore.writePage(videoKey, 1, feed.total, feed.comments)
-        Log.i(TAG, "comments $videoKey: page1=${feed.comments.size}/${feed.total}")
+
+        // First page of each popular thread, so "共 N 条回复" is usable offline too. Bounded:
+        // a hot comment section can have hundreds of threads and caching them all would cost
+        // more than the video itself.
+        var threads = 0
+        for (comment in feed.comments) {
+            if (threads >= MAX_CACHED_THREADS) break
+            if (comment.count <= 0) continue
+            if (CommentStore.hasReplies(videoKey, comment.rpid)) continue
+            val replies = runCatching { api.commentReplies(oid, comment.rpid) }.getOrNull() ?: continue
+            CommentStore.writeReplies(videoKey, comment.rpid, 1, replies.total, replies.comments)
+            threads++
+        }
+
+        Log.i(
+            TAG,
+            "comments $videoKey: page1=${feed.comments.size}/${feed.total} threads=$threads",
+        )
     }
+
+    /** Threads whose first reply page is cached alongside the video. */
+    private const val MAX_CACHED_THREADS = 6
 
     private const val SEGMENT_SECONDS = 360L
     private const val MAX_SEGMENTS = 4

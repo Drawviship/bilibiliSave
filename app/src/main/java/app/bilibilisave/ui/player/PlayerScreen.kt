@@ -517,12 +517,8 @@ fun PlayerScreen(
 
     // Comments: cached page 1 immediately, then the network replaces it; more pages on demand.
     LaunchedEffect(videoKey, commentOid, reloadKey) {
-        val oid = commentOid
-        if (oid <= 0) {
-            commentsLoading = false
-            commentError = "缺少 aid，无法加载评论"
-            return@LaunchedEffect
-        }
+        // Cache first: it is keyed by `videoKey`, so it works even when the aid is unknown
+        // (BV-keyed cache entries used to dead-end on "缺少 aid" without ever reading the file).
         withContext(Dispatchers.IO) { CommentStore.readPage(videoKey, 1) }?.let { cached ->
             comments = cached.comments
             commentTotal = cached.total
@@ -530,6 +526,19 @@ fun PlayerScreen(
             commentsFromCache = true
         }
         commentsLoading = comments.isEmpty()
+
+        val oid = commentOid
+        if (oid <= 0) {
+            commentsLoading = false
+            if (comments.isEmpty()) {
+                commentError = if (!online) {
+                    "离线了，这个视频的评论没有缓存"
+                } else {
+                    "拿不到这个视频的编号（aid），评论暂时看不了"
+                }
+            }
+            return@LaunchedEffect
+        }
         val feed = runCatching { ServiceLocator.api.comments(oid, 1) }.getOrNull()
         if (feed != null) {
             comments = feed.comments

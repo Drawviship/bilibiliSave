@@ -260,6 +260,10 @@ private fun BiliRefreshIndicator(
     val accent = MaterialTheme.colorScheme.primary
     var phase by remember { mutableFloatStateOf(0f) }
 
+    // Nothing to show when the list is idle: without this the capsule is still composed (just
+    // transparent) and any jitter in `distanceFraction` makes it flicker.
+    if (!isRefreshing && state.distanceFraction <= 0.01f) return
+
     LaunchedEffect(isRefreshing) {
         if (!isRefreshing) {
             phase = 0f

@@ -41,6 +41,9 @@ object NetworkMonitor {
     private const val PROBE_CONFIRMATIONS = 2
     private const val WATCH_INTERVAL_MS = 10_000L
 
+    /** Consecutive failed requests required before declaring an outage. */
+    private const val FAILURE_CONFIRMATIONS = 2
+
     private val _online = MutableStateFlow(true)
     val online: StateFlow<Boolean> = _online.asStateFlow()
 
@@ -57,6 +60,9 @@ object NetworkMonitor {
 
     @Volatile
     private var watchJob: Job? = null
+
+    @Volatile
+    private var failureStreak = 0
 
     fun init(context: Context) {
         if (registered) return
@@ -108,7 +114,11 @@ object NetworkMonitor {
      * back and every subscriber retries.
      */
     fun reportFailure() {
-        markOffline("request failed")
+        // One failed request is not an outage: a single flaky call would otherwise flip the UI
+        // into offline mode and straight back, over and over.
+        failureStreak++
+        if (failureStreak < FAILURE_CONFIRMATIONS) return
+        markOffline("request failed x$failureStreak")
         if (pollJob?.isActive == true) return
         pollJob = scope.launch {
             var consecutive = 0
@@ -131,6 +141,7 @@ object NetworkMonitor {
 
     /** Called on any successful response: the network is demonstrably usable. */
     fun reportSuccess() {
+        failureStreak = 0
         if (!_online.value) {
             update(true, "request succeeded")
         }
@@ -146,9 +157,19 @@ object NetworkMonitor {
     fun startWatch() {
         if (watchJob?.isActive == true) return
         watchJob = scope.launch {
+            // A single probe is not trustworthy (VPN handover, DNS cache, a proxy answering
+            // once). Requiring a streak in each direction is what stops the feed from flipping
+            // between the live list and the cached list every few seconds.
+            var streak = 0
             while (isActive) {
                 delay(WATCH_INTERVAL_MS)
-                update(probeReal(), "watch")
+                val ok = probeReal()
+                streak = if (ok) streak.coerceAtLeast(0) + 1 else streak.coerceAtMost(0) - 1
+                if (ok && streak >= PROBE_CONFIRMATIONS && !_online.value) {
+                    update(true, "watch ok x$streak")
+                } else if (!ok && -streak >= PROBE_CONFIRMATIONS && _online.value) {
+                    update(false, "watch fail x${-streak}")
+                }
             }
         }
     }

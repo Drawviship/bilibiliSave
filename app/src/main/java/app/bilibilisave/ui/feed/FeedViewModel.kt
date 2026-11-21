@@ -13,6 +13,7 @@ import app.bilibilisave.media.cache.CachedMetaStore
 import app.bilibilisave.media.cache.DislikeStore
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,9 +28,16 @@ data class FeedUiState(
     val error: String? = null,
     val endReached: Boolean = false,
     val source: FeedSource = FeedSource.PC,
+    /** True while the list being shown is the on-disk cache rather than the live feed. */
+    val offlineMode: Boolean = false,
 )
 
+@OptIn(kotlinx.coroutines.FlowPreview::class)
 class FeedViewModel : ViewModel() {
+
+    private companion object {
+        const val ONLINE_DEBOUNCE_MS = 3000L
+    }
 
     private val api = ServiceLocator.api
 
@@ -50,10 +58,15 @@ class FeedViewModel : ViewModel() {
         //    leaving a dead list of expired cover images on screen
         //  - offline -> online: reload, so the cached list is not a dead end
         viewModelScope.launch {
-            NetworkMonitor.online.collect { online ->
+            // Debounce: connectivity can oscillate for a few seconds while a VPN renegotiates,
+            // and every flip otherwise costs a full feed reload (visible as a flashing list).
+            NetworkMonitor.online.debounce(ONLINE_DEBOUNCE_MS).collect { online ->
                 if (!online) {
                     switchToOffline()
-                } else if (_state.value.error != null) {
+                } else if (_state.value.offlineMode) {
+                    // Only recover when we were actually in offline mode. Keying this off
+                    // `error != null` was self-triggering: switching to offline sets `error`,
+                    // so every online blip re-ran a refresh.
                     refresh()
                 }
             }
@@ -62,6 +75,7 @@ class FeedViewModel : ViewModel() {
 
     /** Shows whatever is on disk, with no network request at all. */
     private fun switchToOffline() {
+        if (_state.value.offlineMode) return
         val cached = CachedMetaStore.all().map { it.toFeedItem() }
         job?.cancel()
         _state.update {
@@ -71,6 +85,7 @@ class FeedViewModel : ViewModel() {
                 isRefreshing = false,
                 isLoadingMore = false,
                 endReached = true,
+                offlineMode = true,
                 error = if (cached.isEmpty()) {
                     "当前离线，还没有缓存任何视频"
                 } else {
@@ -121,6 +136,7 @@ class FeedViewModel : ViewModel() {
                         isLoading = false,
                         isRefreshing = false,
                         error = null,
+                        offlineMode = false,
                         endReached = visible.isEmpty(),
                     )
                 }

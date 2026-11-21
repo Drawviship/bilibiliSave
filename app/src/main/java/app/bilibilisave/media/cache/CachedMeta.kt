@@ -16,6 +16,11 @@ import kotlinx.serialization.Serializable
 data class CachedMeta(
     val bvid: String,
     val cid: Long,
+    /**
+     * Numeric aid, when known. Cache keys are `BV…` for web-feed videos and those carry no aid,
+     * which used to make the comment tab report "缺少 aid" — comments are addressed by aid.
+     */
+    val aid: Long = 0,
     val title: String? = null,
     val cover: String? = null,
     val upName: String? = null,
@@ -56,6 +61,14 @@ object CachedMetaStore {
     }
 
     fun get(bvid: String): CachedMeta? = cache[bvid]
+
+    /** Backfills fields discovered after the initial save (currently the aid). */
+    fun updateAid(bvid: String, aid: Long) {
+        val existing = cache[bvid] ?: return
+        if (aid <= 0 || existing.aid == aid) return
+        cache[bvid] = existing.copy(aid = aid)
+        persist()
+    }
 
     fun all(): List<CachedMeta> = cache.values.sortedByDescending { it.savedAt }
 

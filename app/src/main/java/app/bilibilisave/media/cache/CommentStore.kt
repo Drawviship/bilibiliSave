@@ -90,6 +90,9 @@ object CommentStore {
 
     // --- replies inside a thread ----------------------------------------------------------
 
+    fun hasReplies(key: String, root: Long, page: Int = 1): Boolean =
+        fileFor(key, "r${root}_p$page")?.exists() == true
+
     fun readReplies(key: String, root: Long, page: Int = 1): CommentFeed? =
         readFile(fileFor(key, "r${root}_p$page"))?.let { data ->
             CommentFeed(comments = data.comments, total = data.total, page = page, fromCache = true)
