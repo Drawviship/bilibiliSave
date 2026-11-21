@@ -482,18 +482,25 @@ fun BoostBadge(modifier: Modifier = Modifier) {
     val accent = MaterialTheme.colorScheme.primary
     Row(
         modifier = modifier
-            .graphicsLayer {
-                val pulse = 1f + 0.07f * kotlin.math.sin(phase)
-                scaleX = pulse
-                scaleY = pulse
-            }
             .clip(RoundedCornerShape(50))
-            .background(Color.Black.copy(alpha = 0.55f))
+            .background(Color.Black.copy(alpha = 0.5f))
             .padding(horizontal = 10.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text("▶▶", color = accent, fontSize = 9.sp)
-        Spacer(Modifier.width(5.dp))
+        // The arrows chase each other instead of the whole pill scaling: motion stays inside the
+        // badge, so nothing jumps around the picture.
+        repeat(2) { index ->
+            Text(
+                text = "▶",
+                color = accent,
+                fontSize = 9.sp,
+                modifier = Modifier.graphicsLayer {
+                    val wave = kotlin.math.sin(phase + index * 1.1f)
+                    alpha = 0.3f + 0.7f * ((wave + 1f) / 2f)
+                },
+            )
+        }
+        Spacer(Modifier.width(6.dp))
         Text(
             text = "3x 倍速",
             color = Color.White,

@@ -26,6 +26,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -67,12 +72,21 @@ fun HistoryScreen(onOpenVideo: (FeedItem) -> Unit = {}) {
     var remoteItems by remember { mutableStateOf<List<HistoryItem>>(emptyList()) }
     var usingRemote by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
+    var loadingMore by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
+    // `/x/web-interface/history/cursor` pages by cursor, not by page number.
+    var cursorMax by remember { mutableLongStateOf(0L) }
+    var cursorViewAt by remember { mutableLongStateOf(0L) }
+    var endReached by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
         runCatching { ServiceLocator.api.remoteHistory() }
             .onSuccess { data ->
                 remoteItems = data.list
+                cursorMax = data.cursor?.max ?: 0L
+                cursorViewAt = data.cursor?.viewAt ?: 0L
+                endReached = data.list.isEmpty()
                 usingRemote = data.list.isNotEmpty()
                 notice = if (data.list.isEmpty() && localRecords.isNotEmpty()) {
                     "账号历史为空，显示本机记录"
@@ -90,6 +104,24 @@ fun HistoryScreen(onOpenVideo: (FeedItem) -> Unit = {}) {
                 }
             }
         loading = false
+    }
+
+    fun loadMore() {
+        if (loading || loadingMore || endReached || !usingRemote) return
+        scope.launch {
+            loadingMore = true
+            runCatching { ServiceLocator.api.remoteHistory(cursorMax, cursorViewAt) }
+                .onSuccess { data ->
+                    if (data.list.isEmpty()) {
+                        endReached = true
+                    } else {
+                        remoteItems = remoteItems + data.list
+                        cursorMax = data.cursor?.max ?: cursorMax
+                        cursorViewAt = data.cursor?.viewAt ?: cursorViewAt
+                    }
+                }
+            loadingMore = false
+        }
     }
 
     val showEmpty = if (usingRemote) remoteItems.isEmpty() else localRecords.isEmpty()
@@ -180,7 +212,19 @@ fun HistoryScreen(onOpenVideo: (FeedItem) -> Unit = {}) {
                     }
                 }
 
-                else -> LazyColumn(
+                else -> {
+                    val listState = rememberLazyListState()
+                    val shouldLoadMore by remember {
+                        derivedStateOf {
+                            val last = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                            !endReached && last >= remoteItems.lastIndex - 2
+                        }
+                    }
+                    LaunchedEffect(shouldLoadMore) {
+                        if (shouldLoadMore) loadMore()
+                    }
+                LazyColumn(
+                    state = listState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -207,6 +251,41 @@ fun HistoryScreen(onOpenVideo: (FeedItem) -> Unit = {}) {
                             onClick = { onOpenVideo(item.toFeedItem()) },
                         )
                     }
+
+                    if (loadingMore) {
+                        item(key = "loading-more") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                    }
+
+                    if (endReached && remoteItems.size > 6) {
+                        item(key = "end") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "没有更多了",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 10.sp,
+                                )
+                            }
+                        }
+                    }
+                }
                 }
             }
         }

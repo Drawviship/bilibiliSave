@@ -852,8 +852,8 @@ fun PlayerScreen(
             if (boosting) {
                 BoostBadge(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(top = 8.dp, end = 12.dp),
+                        .align(Alignment.TopCenter)
+                        .padding(top = 10.dp),
                 )
             }
 
