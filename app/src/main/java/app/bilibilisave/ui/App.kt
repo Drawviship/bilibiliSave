@@ -12,6 +12,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -30,17 +31,29 @@ import app.bilibilisave.ui.space.toFeedItem
 import app.bilibilisave.ui.settings.SettingsScreen
 
 /**
- * Temporary single-stack navigation: bottom tabs + a full-screen player that covers them.
- * Replaced by navigation-compose once more screens (search, space, comments) land.
+ * Single-stack navigation: bottom tabs at the bottom of the stack, with the player and the
+ * uploader space pushed on top of it.
+ *
+ * A real back stack (instead of a handful of nullable flags) is what makes
+ * "space → video → back → space → back → video → back → tabs" behave: each screen only knows how
+ * to pop itself, and whatever pushed it is still underneath.
  */
+private sealed interface Screen {
+    data class Player(val video: FeedItem) : Screen
+    data class Space(val mid: Long, val name: String, val face: String?) : Screen
+}
+
 @Composable
 fun BiliSaveAppRoot() {
     var tab by remember { mutableIntStateOf(0) }
-    var playing by remember { mutableStateOf<FeedItem?>(null) }
     var loggingIn by remember { mutableStateOf(false) }
     var feedRefreshKey by remember { mutableIntStateOf(0) }
-    // Uploader space. Kept separate from `playing` so backing out of the player returns here.
-    var spaceTarget by remember { mutableStateOf<SpaceTarget?>(null) }
+    val backStack = remember { mutableStateListOf<Screen>() }
+
+    val pop: () -> Unit = {
+        if (backStack.isNotEmpty()) backStack.removeAt(backStack.lastIndex)
+    }
+    val push: (Screen) -> Unit = { backStack.add(it) }
 
     if (loggingIn) {
         LoginScreen(
@@ -54,40 +67,37 @@ fun BiliSaveAppRoot() {
         return
     }
 
-    // The space sits on top of the player: tapping the uploader name from a video opens it, and
-    // backing out returns to that video. Opening a video from the space replaces it.
-    val space = spaceTarget
-    if (space != null) {
-        SpaceScreen(
-            mid = space.mid,
-            name = space.name,
-            faceUrl = space.face,
-            onBack = { spaceTarget = null },
-            onOpenVideo = { video ->
-                spaceTarget = null
-                playing = video.toFeedItem()
-            },
-        )
-        return
-    }
+    when (val top = backStack.lastOrNull()) {
+        is Screen.Space -> {
+            SpaceScreen(
+                mid = top.mid,
+                name = top.name,
+                faceUrl = top.face,
+                onBack = pop,
+                onOpenVideo = { push(Screen.Player(it.toFeedItem())) },
+            )
+            return
+        }
 
-    val current = playing
-    if (current != null) {
-        PlayerScreen(
-            video = current,
-            onBack = { playing = null },
-            onOpenSpace = { mid, name, face ->
-                if (mid > 0) spaceTarget = SpaceTarget(mid, name, face)
-            },
-        )
-        return
+        is Screen.Player -> {
+            PlayerScreen(
+                video = top.video,
+                onBack = pop,
+                onOpenSpace = { mid, name, face ->
+                    if (mid > 0) push(Screen.Space(mid, name, face))
+                },
+            )
+            return
+        }
+
+        null -> Unit
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Box(modifier = Modifier.weight(1f)) {
             when (tab) {
-                0 -> FeedScreen(refreshKey = feedRefreshKey, onItemClick = { playing = it })
-                1 -> CacheManagerScreen(onOpenVideo = { meta -> playing = meta.toFeedItem() })
+                0 -> FeedScreen(refreshKey = feedRefreshKey, onItemClick = { push(Screen.Player(it)) })
+                1 -> CacheManagerScreen(onOpenVideo = { meta -> push(Screen.Player(meta.toFeedItem())) })
                 else -> SettingsScreen(onOpenLogin = { loggingIn = true })
             }
         }
@@ -109,8 +119,6 @@ fun BiliSaveAppRoot() {
         }
     }
 }
-
-private data class SpaceTarget(val mid: Long, val name: String, val face: String?)
 
 private fun CachedMeta.toFeedItem(): FeedItem {
     // Cache keys are `videoKey`, i.e. `BV...` or `av<aid>`. Recovering the aid matters because
