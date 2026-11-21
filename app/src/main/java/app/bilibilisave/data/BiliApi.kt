@@ -1,5 +1,6 @@
 package app.bilibilisave.data
 
+import app.bilibilisave.core.model.AppFeedEnvelope
 import app.bilibilisave.core.model.FeedItem
 import app.bilibilisave.core.model.PlayInfo
 import app.bilibilisave.core.net.ApiResponse
@@ -125,7 +126,8 @@ class BiliApi(
     /**
      * Home recommendation feed. [freshIdx] acts as the page cursor: increment it for every
      * "load more" request so the server returns a fresh batch instead of repeats.
-     */    suspend fun recommend(freshIdx: Int, pageSize: Int = 12): List<FeedItem> {
+     */
+    suspend fun recommendPc(freshIdx: Int, pageSize: Int = 12): List<FeedItem> {
         val params = mapOf(
             "web_location" to BiliConstants.WEB_LOCATION_RCMD,
             "feed_version" to "V8",
@@ -152,16 +154,20 @@ class BiliApi(
      * [qn] 127 asks for the best available; the server downgrades when the account is not
      * entitled. `fnval=4048` == DASH + HDR + 4K + Dolby audio + Dolby vision + 8K + AV1 flags.
      */
-    suspend fun playUrl(bvid: String, cid: Long, qn: Int = 127): PlayInfo {
-        val params = mapOf(
-            "bvid" to bvid,
-            "cid" to cid.toString(),
-            "qn" to qn.toString(),
-            "fnval" to "4048",
-            "fnver" to "0",
-            "fourk" to "1",
-            "otype" to "json",
-        )
+    suspend fun playUrl(videoKey: String, cid: Long, qn: Int = 127): PlayInfo {
+        val params = buildMap {
+            if (videoKey.startsWith("av")) {
+                put("avid", videoKey.removePrefix("av"))
+            } else {
+                put("bvid", videoKey)
+            }
+            put("cid", cid.toString())
+            put("qn", qn.toString())
+            put("fnval", "4048")
+            put("fnver", "0")
+            put("fourk", "1")
+            put("otype", "json")
+        }
         val query = wbi.signQuery(params)
         val url = "${BiliConstants.API_HOST}/x/player/wbi/playurl?$query"
         val parsed = get<ApiResponse<PlayInfo>>(url)
@@ -209,15 +215,49 @@ class BiliApi(
         }.getOrDefault(false)
     }
 
+    /**
+     * App-side recommendation feed (`app.bilibili.com/x/v2/feed/index`), signed with the legacy
+     * appkey scheme. Uses an `idx` cursor instead of the web's `fresh_idx`.
+     */
+    suspend fun recommendApp(idx: Int): List<FeedItem> {
+        val params = LinkedHashMap<String, String>()
+        params["appkey"] = BiliConstants.APP_KEY_ANDROID
+        params["build"] = "8760000"
+        params["mobi_app"] = "android"
+        params["platform"] = "android"
+        params["device"] = "android"
+        params["idx"] = idx.toString()
+        params["flush"] = "0"
+        params["column"] = "2"
+        params["pull"] = "0"
+        params["ts"] = (System.currentTimeMillis() / 1000).toString()
+        val query = BiliCrypto.appSignedQuery(
+            params = params,
+            appKey = BiliConstants.APP_KEY_ANDROID,
+            appSecret = BiliConstants.APP_SECRET_ANDROID,
+        )
+        val url = "${BiliConstants.APP_HOST}/x/v2/feed/index?$query"
+        val body = rawGet(url)
+        val parsed = runCatching {
+            BiliJson.decodeFromString<AppFeedEnvelope>(body)
+        }.getOrNull() ?: return emptyList()
+        return parsed.data?.items.orEmpty()
+            .filter { it.isVideo }
+            .mapNotNull { it.toFeedItem() }
+    }
+
     private suspend inline fun <reified T> get(url: String): T {
+        return BiliJson.decodeFromString<T>(rawGet(url))
+    }
+
+    private suspend fun rawGet(url: String): String {
         val request = Request.Builder().url(url).get().build()
-        val body = client.newCall(request).await().use { response ->
+        return client.newCall(request).await().use { response ->
             if (!response.isSuccessful) {
                 throw BiliApiException(response.code, "http ${response.code}")
             }
             response.body.string()
         }
-        return BiliJson.decodeFromString<T>(body)
     }
 
     private companion object {

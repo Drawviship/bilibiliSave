@@ -30,7 +30,13 @@ data class FeedItem(
     @Transient
     val cover: String? = pic?.let(::normalizeImageUrl)
 
-    val isVideo: Boolean get() = !bvid.isNullOrBlank()
+    /**
+     * Stable identity across both feed sources. The App feed has no `bvid`, only `aid`, so every
+     * cache/history/dislike key is built from this instead of `bvid`.
+     */
+    val videoKey: String get() = bvid?.takeIf { it.isNotBlank() } ?: "av$id"
+
+    val isVideo: Boolean get() = !bvid.isNullOrBlank() || id > 0
     val durationSeconds: Long get() = duration
 }
 

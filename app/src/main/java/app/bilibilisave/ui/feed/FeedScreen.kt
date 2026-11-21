@@ -51,6 +51,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil3.compose.AsyncImage
 import app.bilibilisave.core.model.FeedItem
+import app.bilibilisave.core.model.FeedSource
 import app.bilibilisave.core.model.formatCount
 import app.bilibilisave.core.model.formatDuration
 
@@ -63,6 +64,11 @@ fun FeedScreen(
     val state by viewModel.state.collectAsStateWithLifecycle()
     val gridState = rememberLazyGridState()
     var dislikeTarget by remember { mutableStateOf<FeedItem?>(null) }
+
+    // Coming back from settings after switching PC/App: reload with the new source.
+    LaunchedEffect(Unit) {
+        viewModel.refreshIfSourceChanged()
+    }
 
     val shouldLoadMore by remember {
         derivedStateOf {
@@ -79,7 +85,23 @@ fun FeedScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("推荐", fontWeight = FontWeight.Bold) },
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("推荐", fontWeight = FontWeight.Bold)
+                        Text(
+                            text = if (state.source == FeedSource.PC) "PC" else "App",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 11.sp,
+                            modifier = Modifier
+                                .padding(start = 8.dp)
+                                .background(
+                                    MaterialTheme.colorScheme.surfaceVariant,
+                                    RoundedCornerShape(4.dp),
+                                )
+                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                        )
+                    }
+                },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background,
                     titleContentColor = MaterialTheme.colorScheme.onBackground,
@@ -122,7 +144,7 @@ fun FeedScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.fillMaxSize(),
                     ) {
-                        items(state.items, key = { it.bvid ?: it.id.toString() }) { item ->
+                        items(state.items, key = { it.videoKey }) { item ->
                             FeedCard(
                                 item = item,
                                 onClick = { onItemClick(item) },
@@ -285,12 +307,16 @@ private fun FeedCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
             )
-            Text(
-                text = " · ${formatCount(item.stat?.view ?: 0)}播放",
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontSize = 11.sp,
-                maxLines = 1,
-            )
+            // The App feed carries no `stat`, so don't render a fake "0播放".
+            val views = item.stat?.view ?: 0
+            if (views > 0) {
+                Text(
+                    text = " · ${formatCount(views)}播放",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }

@@ -3,6 +3,7 @@ package app.bilibilisave.ui.feed
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.bilibilisave.core.model.FeedItem
+import app.bilibilisave.core.model.FeedSource
 import app.bilibilisave.core.model.Owner
 import app.bilibilisave.core.net.BiliApiException
 import app.bilibilisave.di.ServiceLocator
@@ -23,6 +24,7 @@ data class FeedUiState(
     val isLoadingMore: Boolean = false,
     val error: String? = null,
     val endReached: Boolean = false,
+    val source: FeedSource = FeedSource.PC,
 )
 
 class FeedViewModel : ViewModel() {
@@ -32,25 +34,47 @@ class FeedViewModel : ViewModel() {
     private val _state = MutableStateFlow(FeedUiState())
     val state: StateFlow<FeedUiState> = _state.asStateFlow()
 
-    /** Cursor for the feed endpoint: starts at 1 and increments per page. */
-    private var cursor = 1
+    /** Web feed uses `fresh_idx`; the app feed uses an `idx` cursor. They advance separately. */
+    private var pcCursor = 1
+    private var appCursor = 1
+
+    private var activeSource: FeedSource = ServiceLocator.settings.feedSource
     private var job: Job? = null
 
     init {
         refresh()
     }
 
+    /** Called when the feed tab becomes visible again, so a settings change takes effect. */
+    fun refreshIfSourceChanged() {
+        val current = ServiceLocator.settings.feedSource
+        if (current == activeSource) return
+        activeSource = current
+        pcCursor = 1
+        appCursor = 1
+        _state.update { it.copy(items = emptyList(), source = current, endReached = false) }
+        refresh()
+    }
+
     fun refresh() {
         job?.cancel()
-        _state.update { it.copy(isRefreshing = it.items.isNotEmpty(), isLoading = it.items.isEmpty(), error = null) }
-        cursor = 1
+        _state.update {
+            it.copy(
+                isRefreshing = it.items.isNotEmpty(),
+                isLoading = it.items.isEmpty(),
+                error = null,
+                source = activeSource,
+            )
+        }
+        if (activeSource == FeedSource.PC) pcCursor = 1 else appCursor = 1
         job = viewModelScope.launch {
             runCatching {
                 api.ensureAuth()
-                api.recommend(freshIdx = cursor)
+                loadPage()
             }.onSuccess { items ->
-                cursor = 2
-                val visible = items.filterNot { DislikeStore.isBlocked(it.bvid, it.owner?.mid) }
+                val visible = items.filterNot { DislikeStore.isBlocked(it.videoKey, it.owner?.mid) }
+                // PC keeps a monotonically increasing cursor; app feed expects the last item's idx.
+                advanceCursor(items, visible)
                 _state.update {
                     it.copy(
                         items = visible,
@@ -60,11 +84,8 @@ class FeedViewModel : ViewModel() {
                         endReached = visible.isEmpty(),
                     )
                 }
-                // Core feature: hand the head of the feed to WorkManager for background caching.
                 ServiceLocator.submitPrefetch(visible)
             }.onFailure { error ->
-                // Offline / API down: fall back to what is already on disk so cached videos
-                // stay reachable instead of showing an empty error screen.
                 val cached = CachedMetaStore.all().map { it.toFeedItem() }
                 _state.update {
                     it.copy(
@@ -89,13 +110,13 @@ class FeedViewModel : ViewModel() {
         if (current.items.isEmpty()) return
         _state.update { it.copy(isLoadingMore = true, error = null) }
         viewModelScope.launch {
-            runCatching { api.recommend(freshIdx = cursor) }
+            runCatching { loadPage() }
                 .onSuccess { page ->
-                    cursor += 1
-                    val visible = page.filterNot { DislikeStore.isBlocked(it.bvid, it.owner?.mid) }
+                    val visible = page.filterNot { DislikeStore.isBlocked(it.videoKey, it.owner?.mid) }
+                    advanceCursor(page, visible)
                     _state.update {
                         val merged = it.items + visible.filterNot { item ->
-                            it.items.any { existing -> existing.bvid == item.bvid }
+                            it.items.any { existing -> existing.videoKey == item.videoKey }
                         }
                         it.copy(
                             items = merged,
@@ -111,6 +132,19 @@ class FeedViewModel : ViewModel() {
         }
     }
 
+    private suspend fun loadPage(): List<FeedItem> = when (activeSource) {
+        FeedSource.PC -> api.recommendPc(pcCursor)
+        FeedSource.APP -> api.recommendApp(appCursor)
+    }
+
+    private fun advanceCursor(raw: List<FeedItem>, visible: List<FeedItem>) {
+        if (raw.isEmpty()) return
+        when (activeSource) {
+            FeedSource.PC -> pcCursor += 1
+            FeedSource.APP -> appCursor += 1
+        }
+    }
+
     private fun Throwable.toUserMessage(): String = when {
         this is BiliApiException && isRiskControlled -> "请求被 B 站风控拦截（$code），稍后再试"
         this is BiliApiException && isLoginRequired -> "需要登录后使用"
@@ -121,10 +155,14 @@ class FeedViewModel : ViewModel() {
     /**
      * "Not interested" with similar-content semantics: locally blocks the uploader, hides all of
      * their cards, and reports it to Bilibili so the server also stops recommending them.
+     *
+     * Reporting goes through the account-level `/x/web-interface/feedback/dislike`: the App feed
+     * has no separate dislike endpoint (probed, all 404), and that endpoint does not care which
+     * feed produced the item.
      */
     fun blockSimilar(item: FeedItem) {
         val mid = item.owner?.mid ?: 0L
-        item.bvid?.let { DislikeStore.blockVideo(it) }
+        DislikeStore.blockVideo(item.videoKey)
         if (mid > 0) DislikeStore.blockUploader(mid)
         _state.update { state ->
             state.copy(items = state.items.filterNot { it.owner?.mid == mid })

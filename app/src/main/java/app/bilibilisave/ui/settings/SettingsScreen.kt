@@ -30,6 +30,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.bilibilisave.BuildConfig
+import app.bilibilisave.core.model.FeedSource
 import app.bilibilisave.di.ServiceLocator
 import app.bilibilisave.media.cache.CacheSettings
 import app.bilibilisave.media.cache.DislikeStore
@@ -45,6 +46,7 @@ fun SettingsScreen() {
     var maxDuration by remember { mutableIntStateOf(settings.maxDurationMinutes) }
     var quotaGb by remember { mutableIntStateOf(settings.quotaGb) }
     var deleteAfterWatch by remember { mutableStateOf(settings.deleteAfterWatch) }
+    var feedSource by remember { mutableStateOf(settings.feedSource) }
     var refreshTick by remember { mutableIntStateOf(0) }
 
     @Suppress("UNUSED_EXPRESSION")
@@ -68,6 +70,32 @@ fun SettingsScreen() {
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 8.dp),
         ) {
+            SectionTitle("推荐流")
+
+            OptionRow(
+                title = "推荐流来源",
+                subtitle = "PC 为网页端接口，移动端为 App 接口，内容与排序不同；切换后回到推荐页自动重载",
+                options = listOf("PC / 网页端", "移动端 App"),
+                selectedIndex = if (feedSource == FeedSource.PC) 0 else 1,
+                onSelect = { index ->
+                    feedSource = if (index == 0) FeedSource.PC else FeedSource.APP
+                    settings.feedSource = feedSource
+                },
+            )
+
+            Text(
+                text = if (feedSource == FeedSource.PC) {
+                    "当前：PC 端 /x/web-interface/wbi/index/top/feed/rcmd（WBI 签名）"
+                } else {
+                    "当前：移动端 app.bilibili.com/x/v2/feed/index（appkey 签名，idx 游标）"
+                },
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
             SectionTitle("自动预缓存")
 
             SwitchRow(

@@ -26,7 +26,12 @@ data class PrefetchJob(
 object PrefetchQueue {
 
     private const val KEY = "prefetch_queue_v1"
-    private const val MAX_SIZE = 40
+
+    /**
+     * Hard cap on queued jobs. The ad-driven feed can be refreshed repeatedly, so without this
+     * the queue grows unbounded and the worker ends up downloading far more than "the next few".
+     */
+    private const val MAX_SIZE = 20
 
     @Volatile
     private var loaded = false
@@ -55,16 +60,17 @@ object PrefetchQueue {
             .filter { it.durationSeconds in 1..maxDurationSeconds }
             .take(limit)
             .forEachIndexed { index, item ->
-                val bvid = item.bvid ?: return@forEachIndexed
-                if (pending.containsKey(bvid)) return@forEachIndexed
-                if (CachedMetaStore.get(bvid) != null) return@forEachIndexed
+                // The app feed has no bvid, so identity is bvid-or-"av{aid}".
+                val key = item.videoKey
+                if (pending.containsKey(key)) return@forEachIndexed
+                if (CachedMetaStore.get(key) != null) return@forEachIndexed
                 // Watch-ahead queue: never spend disk on something already watched.
-                if (WatchHistory.isWatched(bvid)) return@forEachIndexed
+                if (WatchHistory.isWatched(key)) return@forEachIndexed
                 // Never cache disliked videos or anything from a blocked uploader.
-                if (DislikeStore.isBlocked(bvid, item.owner?.mid)) return@forEachIndexed
+                if (DislikeStore.isBlocked(key, item.owner?.mid)) return@forEachIndexed
                 if (pending.size >= MAX_SIZE) return@forEachIndexed
-                pending[bvid] = PrefetchJob(
-                    bvid = bvid,
+                pending[key] = PrefetchJob(
+                    bvid = key,
                     cid = item.cid,
                     title = item.title,
                     cover = item.cover,

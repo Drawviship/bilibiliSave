@@ -40,6 +40,11 @@ class CacheSettings private constructor(private val prefs: SharedPreferences) {
         get() = prefs.getBoolean(KEY_DELETE_AFTER_WATCH, false)
         set(value) = prefs.edit().putBoolean(KEY_DELETE_AFTER_WATCH, value).apply()
 
+    /** Which recommendation pipeline feeds the home page. */
+    var feedSource: app.bilibilisave.core.model.FeedSource
+        get() = app.bilibilisave.core.model.FeedSource.fromStorage(prefs.getString(KEY_FEED_SOURCE, "pc"))
+        set(value) = prefs.edit().putString(KEY_FEED_SOURCE, value.storageValue).apply()
+
     val quotaBytes: Long get() = quotaGb.toLong() * 1024 * 1024 * 1024
 
     companion object {
@@ -49,6 +54,7 @@ class CacheSettings private constructor(private val prefs: SharedPreferences) {
         private const val KEY_WIFI_ONLY = "wifi_only"
         private const val KEY_QUOTA_GB = "quota_gb"
         private const val KEY_DELETE_AFTER_WATCH = "delete_after_watch"
+        private const val KEY_FEED_SOURCE = "feed_source"
 
         const val DEFAULT_COUNT = 8
         const val DEFAULT_MAX_DURATION = 20

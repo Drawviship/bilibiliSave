@@ -63,21 +63,21 @@ fun PlayerScreen(
         onDispose { exoPlayer.release() }
     }
 
-    LaunchedEffect(video.bvid, video.cid) {
-        val bvid = video.bvid
-        if (bvid.isNullOrBlank()) {
+    LaunchedEffect(video.videoKey, video.cid) {
+        val key = video.videoKey
+        if (video.cid <= 0) {
             isLoading = false
-            errorText = "缺少 bvid"
+            errorText = "缺少 cid，无法解析播放地址"
             return@LaunchedEffect
         }
         isLoading = true
         errorText = null
-        runCatching { ServiceLocator.api.playUrl(bvid, video.cid) }
+        runCatching { ServiceLocator.api.playUrl(key, video.cid) }
             .onSuccess { info ->
                 val source = VodCache.buildMediaSource(
                     info = info,
                     client = ServiceLocator.httpClient,
-                    bvid = bvid,
+                    bvid = key,
                     cid = video.cid,
                 )
                 if (source == null) {
@@ -90,12 +90,12 @@ fun PlayerScreen(
                 isLoading = false
                 // Opening a video marks it watched: the prefetcher is a watch-ahead queue, so it
                 // must stop spending disk on things already consumed.
-                markWatchedIfNeeded(bvid, video)
+                markWatchedIfNeeded(key, video)
             }
             .onFailure { error ->
                 // Offline / API failure: fall back to persisted playback metadata. The CDN URLs
                 // may be expired, but a complete cache hit means no network request is made.
-                val meta = CachedMetaStore.get(bvid)
+                val meta = CachedMetaStore.get(key)
                 val cachedSource = meta?.let {
                     VodCache.buildMediaSourceFromMeta(it, ServiceLocator.httpClient)
                 }
@@ -104,7 +104,7 @@ fun PlayerScreen(
                     exoPlayer.prepare()
                     exoPlayer.play()
                     playingFromCache = true
-                    markWatchedIfNeeded(bvid, video)
+                    markWatchedIfNeeded(key, video)
                 } else {
                     errorText = error.message ?: "播放地址获取失败"
                 }
@@ -176,16 +176,22 @@ fun PlayerScreen(
                     color = MaterialTheme.colorScheme.primary,
                     style = MaterialTheme.typography.bodyMedium,
                 )
-                Text(
-                    text = "${formatCount(video.stat?.view ?: 0)}播放",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                Text(
-                    text = "${formatCount(video.stat?.danmaku ?: 0)}弹幕",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall,
-                )
+                val views = video.stat?.view ?: 0
+                if (views > 0) {
+                    Text(
+                        text = "${formatCount(views)}播放",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                val danmaku = video.stat?.danmaku ?: 0
+                if (danmaku > 0) {
+                    Text(
+                        text = "${formatCount(danmaku)}弹幕",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
             }
 
             errorText?.let { message ->
@@ -217,12 +223,12 @@ fun PlayerScreen(
 }
 
 /** Records the watch and, when enabled, frees the cached copy right away. */
-private fun markWatchedIfNeeded(bvid: String, video: FeedItem) {
+private fun markWatchedIfNeeded(videoKey: String, video: FeedItem) {
     WatchHistory.markWatched(
-        bvid = bvid,
+        bvid = videoKey,
         durationMs = video.durationSeconds * 1000,
     )
     if (ServiceLocator.settings.deleteAfterWatch) {
-        CachedMetaStore.get(bvid)?.let { VodCache.removeCached(it) }
+        CachedMetaStore.get(videoKey)?.let { VodCache.removeCached(it) }
     }
 }
