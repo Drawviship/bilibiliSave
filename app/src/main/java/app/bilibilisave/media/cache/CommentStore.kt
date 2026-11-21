@@ -80,8 +80,14 @@ object CommentStore {
             CommentFeed(comments = data.comments, total = data.total, page = page, fromCache = true)
         }
 
+    fun hasPage(key: String, page: Int = 1): Boolean =
+        fileFor(key, "p$page")?.exists() == true
+
+    /**
+     * Stores a page. Empty pages are written too: they record "this video has no comments" so the
+     * prefetcher does not retry it forever.
+     */
     fun writePage(key: String, page: Int, total: Int, comments: List<Comment>) {
-        if (comments.isEmpty()) return
         writeFile(
             fileFor(key, "p$page"),
             Page(comments = comments, total = total, page = page, savedAt = now()),
@@ -99,7 +105,6 @@ object CommentStore {
         }
 
     fun writeReplies(key: String, root: Long, page: Int, total: Int, comments: List<Comment>) {
-        if (comments.isEmpty()) return
         writeFile(
             fileFor(key, "r${root}_p$page"),
             Page(comments = comments, total = total, page = page, savedAt = now()),

@@ -41,6 +41,7 @@ class PrefetchWorker(
         // Videos cached before danmaku caching existed still need their comments.
         runCatching { PrefetchEngine.backfillDanmaku(ServiceLocator.api, MAX_DANMAKU_BACKFILL) }
             .onSuccess { if (it > 0) Log.i(TAG, "danmaku backfilled=$it") }
+        runCatching { PrefetchEngine.backfillComments(ServiceLocator.api, MAX_COMMENT_BACKFILL) }
 
         while (!isStopped &&
             processed < MAX_PER_RUN &&
@@ -136,5 +137,8 @@ class PrefetchWorker(
 
         /** Videos per worker run whose missing danmaku gets backfilled. */
         private const val MAX_DANMAKU_BACKFILL = 3
+
+        /** Comment pages per worker run that get retried after a throttled prefetch. */
+        private const val MAX_COMMENT_BACKFILL = 3
     }
 }

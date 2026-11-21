@@ -6,6 +6,7 @@ import androidx.media3.common.util.UnstableApi
 import app.bilibilisave.core.model.FeedItem
 import app.bilibilisave.core.net.BiliApiException
 import app.bilibilisave.data.BiliApi
+import kotlinx.coroutines.delay
 import okhttp3.OkHttpClient
 
 /**
@@ -76,6 +77,31 @@ object PrefetchEngine {
             Log.w(TAG, "failed ${job.bvid}: ${e.message}")
             return false
         }
+    }
+
+    /**
+     * Fills in comment pages that a previous prefetch failed to fetch.
+     *
+     * Roughly one in ten videos ended up with a cached description but no comments: the worker
+     * fires view + page + several thread requests back to back and Bilibili starts throttling.
+     * Small, bounded top-ups spread the retries over later runs.
+     */
+    suspend fun backfillComments(api: BiliApi, limit: Int = 2): Int {
+        if (!CommentStore.isInitialized()) return 0
+        var done = 0
+        for (meta in CachedMetaStore.all()) {
+            if (done >= limit) break
+            if (CommentStore.hasPage(meta.bvid, 1)) continue
+            val aid = meta.aid.takeIf { it > 0 }
+                ?: runCatching { api.videoDetail(meta.bvid).aid }.getOrNull()?.takeIf { it > 0 }
+                ?: continue
+            CachedMetaStore.updateAid(meta.bvid, aid)
+            val feed = runCatching { api.comments(aid, page = 1) }.getOrNull() ?: continue
+            CommentStore.writePage(meta.bvid, 1, feed.total, feed.comments)
+            done++
+        }
+        if (done > 0) Log.i(TAG, "comments backfilled=$done")
+        return done
     }
 
     /** Builds a queue job from a feed card. */
@@ -172,6 +198,7 @@ object PrefetchEngine {
             if (threads >= MAX_CACHED_THREADS) break
             if (comment.count <= 0) continue
             if (CommentStore.hasReplies(videoKey, comment.rpid)) continue
+            delay(THREAD_REQUEST_GAP_MS)
             val replies = runCatching { api.commentReplies(oid, comment.rpid) }.getOrNull() ?: continue
             CommentStore.writeReplies(videoKey, comment.rpid, 1, replies.total, replies.comments)
             threads++
@@ -184,7 +211,10 @@ object PrefetchEngine {
     }
 
     /** Threads whose first reply page is cached alongside the video. */
-    private const val MAX_CACHED_THREADS = 6
+    private const val MAX_CACHED_THREADS = 3
+
+    /** Gap between thread requests; back-to-back calls are what gets the worker throttled. */
+    private const val THREAD_REQUEST_GAP_MS = 400L
 
     private const val SEGMENT_SECONDS = 360L
     private const val MAX_SEGMENTS = 4
