@@ -193,6 +193,10 @@ fun CacheManagerScreen(
                 )
             }
 
+            // Explicit weight on the container, not on the LazyColumn: when it lived inside the
+            // if/else the column collapsed to the height of its four rows and left the action
+            // buttons floating in the middle of the screen.
+            Box(modifier = Modifier.weight(1f)) {
             if (sorted.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
@@ -208,7 +212,7 @@ fun CacheManagerScreen(
                 }
             } else {
                 LazyColumn(
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -224,35 +228,38 @@ fun CacheManagerScreen(
                         )
                     }
                 }
+            }
+            }
 
+            // Actions live outside the weighted box so they stay pinned to the bottom of the
+            // screen instead of floating wherever the list happens to end.
+            TextButton(
+                onClick = { confirmClear = true },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 2.dp),
+            ) {
+                Text("清空全部缓存", color = MaterialTheme.colorScheme.error)
+            }
+
+            // Reclaims data the cache page cannot reach: entries whose bytes the LRU evicted,
+            // and keys no cache entry points at.
+            if (validBytes < totalBytes - 64L * 1024 * 1024) {
                 TextButton(
-                    onClick = { confirmClear = true },
+                    onClick = {
+                        scope.launch {
+                            withContext(Dispatchers.IO) { VodCache.purgeOrphans() }
+                            reload()
+                        }
+                    },
                     modifier = Modifier
-                        .align(Alignment.CenterHorizontally)
-                        .padding(bottom = 8.dp),
+                        .fillMaxWidth()
+                        .padding(bottom = 4.dp),
                 ) {
-                    Text("清空全部缓存", color = MaterialTheme.colorScheme.error)
-                }
-
-                // Reclaims data the cache page cannot reach: entries whose bytes the LRU
-                // evicted, and keys no cache entry points at.
-                if (validBytes < totalBytes - 64L * 1024 * 1024) {
-                    TextButton(
-                        onClick = {
-                            scope.launch {
-                                withContext(Dispatchers.IO) { VodCache.purgeOrphans() }
-                                reload()
-                            }
-                        },
-                        modifier = Modifier
-                            .align(Alignment.CenterHorizontally)
-                            .padding(bottom = 8.dp),
-                    ) {
-                        Text(
-                            "清理失效数据（可释放 ${formatBytes(totalBytes - validBytes)}）",
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
+                    Text(
+                        "清理失效数据（可释放 ${formatBytes(totalBytes - validBytes)}）",
+                        color = MaterialTheme.colorScheme.primary,
+                    )
                 }
             }
         }
