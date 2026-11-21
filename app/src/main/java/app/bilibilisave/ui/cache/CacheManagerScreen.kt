@@ -130,7 +130,10 @@ fun CacheManagerScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
+                // Only the top inset: the app's own NavigationBar already sits below this screen
+                // and covers the system gesture area, so applying the Scaffold's bottom inset
+                // here added a second gap under the last button.
+                .padding(top = innerPadding.calculateTopPadding()),
         ) {
             Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                 Row(
