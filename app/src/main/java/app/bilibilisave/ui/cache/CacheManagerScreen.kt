@@ -28,8 +28,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,33 +67,53 @@ import kotlinx.coroutines.delay
 fun CacheManagerScreen(
     onOpenVideo: (CachedMeta) -> Unit = {},
 ) {
-    var refreshKey by remember { mutableIntStateOf(0) }
+
     var sortBySize by remember { mutableStateOf(false) }
     var showWatched by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    // State, not a tick counter. `CachedMetaStore.all()` returns a new list object every call, so
+    // bumping a key every 2s used to force a full re-sort on each poll — and re-sorting by size
+    // reads the cache index for every entry, which made the list visibly jump while anything was
+    // downloading. Assigning a `List` uses structural equality, so an unchanged list recomposes
+    // nothing.
+    var metas by remember { mutableStateOf(CachedMetaStore.all()) }
+    var totalBytes by remember { mutableLongStateOf(VodCache.sizeBytes()) }
+    var queued by remember { mutableIntStateOf(PrefetchQueue.all(context).size) }
+
+    fun reload() {
+        metas = CachedMetaStore.all()
+        totalBytes = VodCache.sizeBytes()
+        queued = PrefetchQueue.all(context).size
+    }
 
     // The worker writes metadata only after a video finishes, so poll while this screen is
     // visible; otherwise a video being downloaded looks like it vanished.
     LaunchedEffect(Unit) {
         while (true) {
             delay(2000)
-            refreshKey++
+            reload()
         }
     }
 
-    val metas = remember(refreshKey) { CachedMetaStore.all() }
-    val totalBytes = remember(refreshKey) { VodCache.sizeBytes() }
-    val queued = remember(refreshKey) { PrefetchQueue.all(context).size }
-    val pending = remember(metas, refreshKey) { metas.filterNot { WatchHistory.isCompleted(it.bvid) } }
-    val watched = remember(metas, refreshKey) { metas.filter { WatchHistory.isCompleted(it.bvid) } }
+    val pending = remember(metas) { metas.filterNot { WatchHistory.isCompleted(it.bvid) } }
+    val watched = remember(metas) { metas.filter { WatchHistory.isCompleted(it.bvid) } }
     val quotaBytes = ServiceLocator.settings.quotaBytes
 
     val base = if (showWatched) watched else pending
-    val sorted = remember(base, sortBySize) {
-        if (sortBySize) base.sortedByDescending { VodCache.metaSizeBytes(it) }
-        else base.sortedByDescending { it.savedAt }
+    // Sizes are resolved once per data change instead of inside the comparator: sorting 100 items
+    // by `metaSizeBytes` means O(n log n) Media3 index lookups per pass.
+    val sizeMap = remember(metas) { metas.associate { it.bvid to VodCache.metaSizeBytes(it) } }
+    val validBytes = remember(sizeMap) { sizeMap.values.sum() }
+    val sorted = remember(base, sortBySize, sizeMap) {
+        if (sortBySize) {
+            base.sortedByDescending { sizeMap[it.bvid] ?: 0L }
+        } else {
+            base.sortedByDescending { it.savedAt }
+        }
     }
 
     Scaffold(
@@ -194,7 +219,7 @@ fun CacheManagerScreen(
                             onClick = { onOpenVideo(meta) },
                             onDelete = {
                                 VodCache.removeCached(meta)
-                                refreshKey++
+                                reload()
                             },
                         )
                     }
@@ -207,6 +232,27 @@ fun CacheManagerScreen(
                         .padding(bottom = 8.dp),
                 ) {
                     Text("清空全部缓存", color = MaterialTheme.colorScheme.error)
+                }
+
+                // Reclaims data the cache page cannot reach: entries whose bytes the LRU
+                // evicted, and keys no cache entry points at.
+                if (validBytes < totalBytes - 64L * 1024 * 1024) {
+                    TextButton(
+                        onClick = {
+                            scope.launch {
+                                withContext(Dispatchers.IO) { VodCache.purgeOrphans() }
+                                reload()
+                            }
+                        },
+                        modifier = Modifier
+                            .align(Alignment.CenterHorizontally)
+                            .padding(bottom = 8.dp),
+                    ) {
+                        Text(
+                            "清理失效数据（可释放 ${formatBytes(totalBytes - validBytes)}）",
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
                 }
             }
         }
@@ -222,7 +268,7 @@ fun CacheManagerScreen(
                     onClick = {
                         VodCache.clearAllCached()
                         confirmClear = false
-                        refreshKey++
+                        reload()
                     },
                 ) { Text("清空", color = MaterialTheme.colorScheme.error) }
             },

@@ -218,6 +218,45 @@ object VodCache {
         CacheWriter(cacheDataSource, spec, ByteArray(64 * 1024), null).cache()
     }
 
+    /**
+     * Drops data that no longer belongs to a cache entry.
+     *
+     * Two kinds accumulate: cache keys whose metadata was removed (deleted from the manager
+     * while the bytes were still being written), and metadata whose bytes the LRU evicted. Both
+     * leave the cache page showing entries that no longer occupy disk while `cacheSpace` keeps
+     * reporting gigabytes that can never be reclaimed from the UI.
+     *
+     * @return (entries removed, bytes freed by key deletion)
+     */
+    fun purgeOrphans(): Pair<Int, Long> {
+        if (!initialized) return 0 to 0L
+        var removed = 0
+        var freed = 0L
+
+        // 1. Metadata whose bytes are gone (evicted or removed behind our back).
+        for (meta in CachedMetaStore.all()) {
+            val videoBytes = cachedBytes(meta.videoKey)
+            val audioBytes = meta.audioKey?.let { cachedBytes(it) } ?: 0L
+            if (videoBytes == 0L && audioBytes == 0L) {
+                CachedMetaStore.remove(meta.bvid)
+                removed++
+            }
+        }
+
+        // 2. Cache keys that no metadata points at any more.
+        val referenced = CachedMetaStore.all()
+            .flatMap { listOfNotNull(it.videoKey, it.audioKey) }
+            .toSet()
+        runCatching {
+            cache.keys.filterNot { it in referenced }.forEach { key ->
+                freed += cachedBytes(key)
+                remove(key)
+                removed++
+            }
+        }
+        return removed to freed
+    }
+
     fun pickVideo(info: PlayInfo): DashVideo? {
         val videos = info.dash?.video.orEmpty().filter { it.url.isNotBlank() }
         if (videos.isEmpty()) return null
