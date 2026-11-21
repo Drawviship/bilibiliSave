@@ -48,10 +48,14 @@ object BiliHttp {
 suspend fun Call.await(): Response = suspendCancellableCoroutine { cont ->
     enqueue(object : Callback {
         override fun onFailure(call: Call, e: IOException) {
+            // Direct evidence that the network is unusable right now. The system's connectivity
+            // callbacks are not reliable for this on every OEM (MIUI never reported flight mode).
+            NetworkMonitor.reportFailure()
             if (cont.isActive) cont.resumeWithException(e)
         }
 
         override fun onResponse(call: Call, response: Response) {
+            NetworkMonitor.reportSuccess()
             if (cont.isActive) cont.resume(response) else response.close()
         }
     })
