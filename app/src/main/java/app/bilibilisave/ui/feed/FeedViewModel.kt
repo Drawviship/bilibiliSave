@@ -6,12 +6,14 @@ import app.bilibilisave.core.model.FeedItem
 import app.bilibilisave.core.model.FeedSource
 import app.bilibilisave.core.model.Owner
 import app.bilibilisave.core.net.BiliApiException
+import app.bilibilisave.core.net.NetworkMonitor
 import app.bilibilisave.di.ServiceLocator
 import app.bilibilisave.media.cache.CachedMeta
 import app.bilibilisave.media.cache.CachedMetaStore
 import app.bilibilisave.media.cache.DislikeStore
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -43,6 +45,15 @@ class FeedViewModel : ViewModel() {
 
     init {
         refresh()
+        // Coming back online reloads the feed automatically, so the offline list is not a dead end
+        // the user has to escape by killing the app.
+        viewModelScope.launch {
+            NetworkMonitor.online.drop(1).collect { online ->
+                if (online && _state.value.error != null) {
+                    refresh()
+                }
+            }
+        }
     }
 
     /** Called when the feed tab becomes visible again, so a settings change takes effect. */

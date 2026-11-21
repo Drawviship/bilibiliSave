@@ -373,7 +373,7 @@ fun PlayerScreen(
 
     // Feed items from the uploader space carry no cid (the list endpoint does not return it),
     // so resolve it from the view payload before asking for a playback manifest.
-    LaunchedEffect(videoKey, video.cid) {
+    LaunchedEffect(videoKey, video.cid, reloadKey) {
         if (resolvedCid <= 0) {
             isLoading = true
             val detail = runCatching { ServiceLocator.api.videoDetail(videoKey) }.getOrNull()
@@ -385,6 +385,10 @@ fun PlayerScreen(
                 }
             }
         }
+        // `reloadKey > 0` means the network just came back. Only retry when the previous attempt
+        // actually failed — reloading a video that is already playing would restart the stream
+        // for nothing.
+        if (reloadKey > 0 && errorText == null) return@LaunchedEffect
         load(qn = 127, seekToMs = null, autoPlay = true, cid = resolvedCid)
     }
 
