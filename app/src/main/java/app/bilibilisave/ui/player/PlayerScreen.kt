@@ -160,6 +160,9 @@ fun PlayerScreen(
     // True aspect ratio of the video (width / height). Drives the player container shape and
     // whether "fullscreen" means "rotate to landscape" or "fill the screen upright".
     var videoAspect by remember { mutableFloatStateOf(16f / 9f) }
+    // Usually `video.cid`, but feed entries coming from an uploader space have none and it is
+    // resolved from the view payload on first load.
+    var resolvedCid by remember(video.videoKey) { mutableLongStateOf(video.cid) }
     val isVerticalVideo = videoAspect < 1f
     var isBuffering by remember { mutableStateOf(false) }
 
@@ -279,8 +282,8 @@ fun PlayerScreen(
     }
 
     // --- playback ------------------------------------------------------------------------
-    suspend fun load(qn: Int, seekToMs: Long?, autoPlay: Boolean) {
-        if (video.cid <= 0) {
+    suspend fun load(qn: Int, seekToMs: Long?, autoPlay: Boolean, cid: Long) {
+        if (cid <= 0) {
             isLoading = false
             errorText = "缺少 cid，无法解析播放地址"
             return
@@ -314,7 +317,7 @@ fun PlayerScreen(
             }
         }
 
-        runCatching { ServiceLocator.api.playUrl(videoKey, video.cid, qn) }
+        runCatching { ServiceLocator.api.playUrl(videoKey, cid, qn) }
             .onSuccess { info ->
                 currentPlayInfo = info
                 qualities = info.acceptDescription
@@ -326,7 +329,7 @@ fun PlayerScreen(
                     info = info,
                     client = ServiceLocator.httpClient,
                     bvid = videoKey,
-                    cid = video.cid,
+                    cid = cid,
                 )
                 if (source == null) {
                     errorText = "没有可用的播放地址（可能需要登录或该视频受限）"
@@ -368,8 +371,21 @@ fun PlayerScreen(
             }
     }
 
+    // Feed items from the uploader space carry no cid (the list endpoint does not return it),
+    // so resolve it from the view payload before asking for a playback manifest.
     LaunchedEffect(videoKey, video.cid) {
-        load(qn = 127, seekToMs = null, autoPlay = true)
+        if (resolvedCid <= 0) {
+            isLoading = true
+            val detail = runCatching { ServiceLocator.api.videoDetail(videoKey) }.getOrNull()
+            val cid = detail?.pages?.firstOrNull()?.cid ?: 0L
+            if (cid > 0) resolvedCid = cid
+            detail?.dimension?.let { dim ->
+                if (dim.width > 0 && dim.height > 0) {
+                    videoAspect = dim.width.toFloat() / dim.height
+                }
+            }
+        }
+        load(qn = 127, seekToMs = null, autoPlay = true, cid = resolvedCid)
     }
 
     // Danmaku: prefer the on-disk copy written by the prefetcher, so a cached video plays with
@@ -378,8 +394,9 @@ fun PlayerScreen(
     // Every segment is read, fetched and parsed on Dispatchers.IO. A densely commented video has
     // thousands of entries, and doing that work on the main thread is what made opening a cached
     // video feel slow once danmaku caching was added.
-    LaunchedEffect(videoKey, video.cid) {
-        if (video.cid <= 0) return@LaunchedEffect
+    LaunchedEffect(videoKey, resolvedCid) {
+        val cid = resolvedCid
+        if (cid <= 0) return@LaunchedEffect
         val durationSec = video.durationSeconds.takeIf { it > 0 }
             ?: CachedMetaStore.get(videoKey)?.duration?.takeIf { it > 0 }
             ?: currentPlayInfo?.timelength?.div(1000)
@@ -398,14 +415,14 @@ fun PlayerScreen(
         } == true
         for (index in 1..segments) {
             val result = withContext(Dispatchers.IO) {
-                val onDisk = DanmakuStore.has(video.cid, index)
+                val onDisk = DanmakuStore.has(cid, index)
                 val bytes = when {
-                    onDisk -> DanmakuStore.read(video.cid, index)
+                    onDisk -> DanmakuStore.read(cid, index)
                     offlineOnly -> null
                     else -> runCatching {
-                        ServiceLocator.api.danmakuSegment(video.cid, video.id, index)
+                        ServiceLocator.api.danmakuSegment(cid, video.id, index)
                     }.onSuccess {
-                        DanmakuStore.write(video.cid, index, it)
+                        DanmakuStore.write(cid, index, it)
                     }.getOrNull()
                 }
                 val parsed = if (bytes != null && bytes.isNotEmpty()) {
@@ -790,7 +807,7 @@ fun PlayerScreen(
                             selectedQualityIndex = index
                             val resumeAt = exoPlayer.currentPosition
                             val wasPlaying = exoPlayer.isPlaying
-                            scope.launch { load(qn, seekToMs = resumeAt, autoPlay = wasPlaying) }
+                            scope.launch { load(qn, seekToMs = resumeAt, autoPlay = wasPlaying, cid = resolvedCid) }
                         }
                     },
                     onSelectSpeed = { value ->
