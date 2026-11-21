@@ -757,14 +757,12 @@ fun PlayerScreen(
                             onLongPress = {
                                 boosting = true
                                 exoPlayer.setPlaybackSpeed(BOOST_SPEED)
-                                gestureHint = "3x 倍速播放中，松手恢复"
                             },
                             onPress = {
                                 tryAwaitRelease()
                                 if (boosting) {
                                     boosting = false
                                     exoPlayer.setPlaybackSpeed(speed)
-                                    gestureHint = null
                                 }
                             },
                         )
@@ -847,6 +845,16 @@ fun PlayerScreen(
 
             gestureHint?.let { hint ->
                 GestureHint(text = hint, modifier = Modifier.align(Alignment.Center))
+            }
+
+            // Long-press boost indicator: a pulsing pill in the top-right corner instead of a
+            // bubble over the middle of the picture.
+            if (boosting) {
+                BoostBadge(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 8.dp, end = 12.dp),
+                )
             }
 
             if (controlsVisible) {

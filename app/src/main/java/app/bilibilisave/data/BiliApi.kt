@@ -5,6 +5,7 @@ import app.bilibilisave.core.model.Comment
 import app.bilibilisave.core.model.CommentFeed
 import app.bilibilisave.core.model.CommentPageInfo
 import app.bilibilisave.core.model.FeedItem
+import app.bilibilisave.core.model.HistoryData
 import app.bilibilisave.core.model.NavData
 import app.bilibilisave.core.model.PlayInfo
 import app.bilibilisave.core.model.QrGenerateData
@@ -455,6 +456,27 @@ class BiliApi(
     suspend fun spaceStat(mid: Long): SpaceStat? = runCatching {
         get<ApiResponse<SpaceStat>>("${BiliConstants.API_HOST}/x/relation/stat?vmid=$mid").data
     }.getOrNull()
+
+    /** One page of the account's watch history, newest first. */
+    suspend fun remoteHistory(
+        max: Long = 0,
+        viewAt: Long = 0,
+        pageSize: Int = 20,
+    ): HistoryData {
+        val params = mapOf(
+            "max" to max.toString(),
+            "view_at" to viewAt.toString(),
+            "business" to "",
+            "ps" to pageSize.toString(),
+            "web_location" to "333.1387",
+        )
+        val query = wbi.signQuery(params)
+        val parsed = get<ApiResponse<HistoryData>>(
+            "${BiliConstants.API_HOST}/x/web-interface/history/cursor?$query",
+        )
+        if (parsed.code != 0) throw BiliApiException(parsed.code, parsed.message)
+        return parsed.data ?: HistoryData()
+    }
 
     /**
      * Reports playback progress to Bilibili (`/x/click-interface/web/heartbeat`).

@@ -5,17 +5,18 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -25,8 +26,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -38,8 +40,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.bilibilisave.core.model.FeedItem
+import app.bilibilisave.core.model.HistoryItem
 import app.bilibilisave.core.model.Owner
 import app.bilibilisave.core.model.formatDuration
+import app.bilibilisave.core.net.BiliApiException
+import app.bilibilisave.di.ServiceLocator
 import app.bilibilisave.media.cache.WatchHistory
 import app.bilibilisave.media.cache.WatchRecord
 import coil3.compose.AsyncImage
@@ -48,27 +53,56 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Local watch history.
+ * Watch history.
  *
- * Deliberately local: the server-side list is also updated (via the heartbeat in the player), but
- * reading it back would require another paginated API and would break offline. Each row carries a
- * snapshot of the card so it renders without any network at all.
+ * The account list from `/x/web-interface/history/cursor` is the primary source — that is the
+ * same history the Bilibili app shows, including videos watched elsewhere. The local records are
+ * the fallback whenever it cannot be loaded (offline, logged out, throttled), and they are the
+ * only view that works with no network because each row keeps a snapshot of the card.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HistoryScreen(onOpenVideo: (FeedItem) -> Unit = {}) {
-    var refresh by remember { mutableIntStateOf(0) }
-    val records = remember(refresh) { WatchHistory.recent() }
+    var localRecords by remember { mutableStateOf(WatchHistory.recent()) }
+    var remoteItems by remember { mutableStateOf<List<HistoryItem>>(emptyList()) }
+    var usingRemote by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(true) }
+    var notice by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        runCatching { ServiceLocator.api.remoteHistory() }
+            .onSuccess { data ->
+                remoteItems = data.list
+                usingRemote = data.list.isNotEmpty()
+                notice = if (data.list.isEmpty() && localRecords.isNotEmpty()) {
+                    "账号历史为空，显示本机记录"
+                } else {
+                    null
+                }
+            }
+            .onFailure { e ->
+                usingRemote = false
+                localRecords = WatchHistory.recent()
+                notice = when {
+                    e is BiliApiException && e.isLoginRequired -> "未登录，显示本机记录"
+                    !ServiceLocator.isOnline() -> "离线，显示本机记录"
+                    else -> "账号历史暂时取不到，显示本机记录"
+                }
+            }
+        loading = false
+    }
+
+    val showEmpty = if (usingRemote) remoteItems.isEmpty() else localRecords.isEmpty()
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text("历史记录", fontWeight = FontWeight.Bold) },
                 actions = {
-                    if (records.isNotEmpty()) {
+                    if (!usingRemote && localRecords.isNotEmpty()) {
                         TextButton(onClick = {
                             WatchHistory.clear()
-                            refresh++
+                            localRecords = emptyList()
                         }) {
                             Text("清空", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
                         }
@@ -81,46 +115,113 @@ fun HistoryScreen(onOpenVideo: (FeedItem) -> Unit = {}) {
             )
         },
     ) { innerPadding ->
-        if (records.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(top = innerPadding.calculateTopPadding()),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "还没有观看记录。看过的视频会出现在这里，并同步到 B 站账号。",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(32.dp),
-                )
-            }
-            return@Scaffold
-        }
-
-        LazyColumn(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(top = innerPadding.calculateTopPadding()),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            items(records, key = { it.bvid }) { record ->
-                HistoryRow(
-                    record = record,
-                    onClick = {
-                        onOpenVideo(record.toFeedItem())
-                        // Bump the timestamp so the list stays ordered by recency.
-                        refresh++
-                    },
+            notice?.let { text ->
+                Text(
+                    text = text,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                 )
+            }
+
+            when {
+                loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(24.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+
+                showEmpty -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = if (usingRemote) {
+                            "账号里还没有观看记录"
+                        } else {
+                            "还没有观看记录。看过的视频会出现在这里，并同步到 B 站账号。"
+                        },
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(32.dp),
+                    )
+                }
+
+                !usingRemote -> LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    items(localRecords, key = { it.bvid }) { record ->
+                        HistoryRow(
+                            cover = record.cover,
+                            title = record.title ?: record.bvid,
+                            subtitle = record.upName.orEmpty(),
+                            fraction = record.fraction,
+                            progressText = buildString {
+                                if (record.progressMs > 0) {
+                                    append("看到 ${formatDuration(record.progressMs / 1000)}")
+                                    if (record.durationMs > 0) {
+                                        append(" / ${formatDuration(record.durationMs / 1000)}")
+                                    }
+                                    append(" · ")
+                                }
+                                append(formatWhen(record.watchedAt))
+                            },
+                            onClick = {
+                                onOpenVideo(record.toFeedItem())
+                                localRecords = WatchHistory.recent()
+                            },
+                        )
+                    }
+                }
+
+                else -> LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    items(remoteItems, key = { it.videoKey.ifBlank { it.title } }) { item ->
+                        HistoryRow(
+                            cover = item.coverUrl,
+                            title = item.title,
+                            subtitle = item.authorName,
+                            fraction = item.fraction,
+                            progressText = buildString {
+                                when {
+                                    item.progress < 0 -> append("已看完")
+                                    item.progressSeconds > 0 ->
+                                        append("看到 ${formatDuration(item.progressSeconds)}")
+                                    else -> append("未开始")
+                                }
+                                if (item.duration > 0) {
+                                    append(" / ${formatDuration(item.duration)}")
+                                }
+                                append(" · ")
+                                append(formatWhen(item.viewAt * 1000))
+                            },
+                            onClick = { onOpenVideo(item.toFeedItem()) },
+                        )
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun HistoryRow(record: WatchRecord, onClick: () -> Unit) {
+private fun HistoryRow(
+    cover: String?,
+    title: String,
+    subtitle: String,
+    fraction: Float,
+    progressText: String,
+    onClick: () -> Unit,
+) {
     Row(modifier = Modifier.clickable(onClick = onClick)) {
         Box(
             modifier = Modifier
@@ -129,15 +230,14 @@ private fun HistoryRow(record: WatchRecord, onClick: () -> Unit) {
                 .background(MaterialTheme.colorScheme.surfaceVariant),
         ) {
             AsyncImage(
-                model = record.cover,
+                model = cover,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
-            if (record.durationMs > 0) {
-                // Resume indicator: a thin bar along the bottom of the thumbnail.
+            if (fraction > 0f) {
                 LinearProgressIndicator(
-                    progress = { record.fraction },
+                    progress = { fraction },
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
@@ -149,7 +249,7 @@ private fun HistoryRow(record: WatchRecord, onClick: () -> Unit) {
         }
         Column(modifier = Modifier.padding(start = 10.dp)) {
             Text(
-                text = record.title ?: record.bvid,
+                text = title,
                 color = MaterialTheme.colorScheme.onBackground,
                 fontSize = 13.sp,
                 lineHeight = 18.sp,
@@ -157,22 +257,13 @@ private fun HistoryRow(record: WatchRecord, onClick: () -> Unit) {
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                text = record.upName.orEmpty(),
+                text = subtitle,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontSize = 11.sp,
                 modifier = Modifier.padding(top = 2.dp),
             )
             Text(
-                text = buildString {
-                    if (record.progressMs > 0) {
-                        append("看到 ${formatDuration(record.progressMs / 1000)}")
-                        if (record.durationMs > 0) {
-                            append(" / ${formatDuration(record.durationMs / 1000)}")
-                        }
-                        append(" · ")
-                    }
-                    append(formatWhen(record.watchedAt))
-                },
+                text = progressText,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontSize = 10.sp,
                 modifier = Modifier.padding(top = 2.dp),
@@ -190,6 +281,16 @@ private fun WatchRecord.toFeedItem(): FeedItem = FeedItem(
     pic = cover,
     duration = durationMs / 1000,
     owner = upName?.let { Owner(name = it) },
+)
+
+private fun HistoryItem.toFeedItem(): FeedItem = FeedItem(
+    id = aid,
+    bvid = bvid,
+    cid = cid,
+    title = title,
+    pic = cover,
+    duration = duration,
+    owner = Owner(mid = authorMid, name = authorName),
 )
 
 private val timeFormat = SimpleDateFormat("MM-dd HH:mm", Locale.CHINA)

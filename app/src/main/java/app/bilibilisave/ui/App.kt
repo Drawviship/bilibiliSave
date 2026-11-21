@@ -108,7 +108,7 @@ fun BiliSaveAppRoot() {
                 selectedTextColor = MaterialTheme.colorScheme.primary,
                 indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f),
             )
-            listOf("推荐" to "荐", "缓存" to "存", "历史" to "史", "设置" to "设")
+            listOf("推荐" to "荐", "缓存" to "存", "历史" to "历", "设置" to "设")
                 .forEachIndexed { index, (label, glyph) ->
                     NavigationBarItem(
                         selected = tab == index,

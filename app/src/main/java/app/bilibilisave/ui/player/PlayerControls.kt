@@ -24,6 +24,10 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -457,6 +461,45 @@ fun PlayerLoadingOverlay(text: String, modifier: Modifier = Modifier) {
         )
         Spacer(Modifier.height(8.dp))
         Text(text = text, color = Color.White.copy(alpha = 0.9f), fontSize = 11.sp)
+    }
+}
+
+/**
+ * "3x 倍速" pill shown in the corner while a long-press boosts playback.
+ *
+ * The breathing scale lives inside `graphicsLayer` so the animation never triggers composition;
+ * only the layer is re-evaluated each frame.
+ */
+@Composable
+fun BoostBadge(modifier: Modifier = Modifier) {
+    var phase by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            withFrameNanos { }
+            phase = (phase + 0.14f) % 6.2831855f
+        }
+    }
+    val accent = MaterialTheme.colorScheme.primary
+    Row(
+        modifier = modifier
+            .graphicsLayer {
+                val pulse = 1f + 0.07f * kotlin.math.sin(phase)
+                scaleX = pulse
+                scaleY = pulse
+            }
+            .clip(RoundedCornerShape(50))
+            .background(Color.Black.copy(alpha = 0.55f))
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("▶▶", color = accent, fontSize = 9.sp)
+        Spacer(Modifier.width(5.dp))
+        Text(
+            text = "3x 倍速",
+            color = Color.White,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+        )
     }
 }
 
