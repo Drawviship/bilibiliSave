@@ -1,0 +1,18 @@
+*.iml
+.gradle/
+local.properties
+.idea/
+.DS_Store
+build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.keystore
+signing.properties
+.kotlin/
+
+# Local scratch: login QR codes, captured cookies, adb screenshots, helper scripts.
+.tmp/
+*.log

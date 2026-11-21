@@ -1,0 +1,78 @@
+package app.bilibilisave.ui
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+import app.bilibilisave.core.model.FeedItem
+import app.bilibilisave.core.model.Owner
+import app.bilibilisave.media.cache.CachedMeta
+import app.bilibilisave.ui.cache.CacheManagerScreen
+import app.bilibilisave.ui.feed.FeedScreen
+import app.bilibilisave.ui.player.PlayerScreen
+import app.bilibilisave.ui.settings.SettingsScreen
+
+/**
+ * Temporary single-stack navigation: bottom tabs + a full-screen player that covers them.
+ * Replaced by navigation-compose once more screens (search, space, comments) land.
+ */
+@Composable
+fun BiliSaveAppRoot() {
+    var tab by remember { mutableIntStateOf(0) }
+    var playing by remember { mutableStateOf<FeedItem?>(null) }
+
+    val current = playing
+    if (current != null) {
+        PlayerScreen(video = current, onBack = { playing = null })
+        return
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Box(modifier = Modifier.weight(1f)) {
+            when (tab) {
+                0 -> FeedScreen(onItemClick = { playing = it })
+                1 -> CacheManagerScreen(onOpenVideo = { meta -> playing = meta.toFeedItem() })
+                else -> SettingsScreen()
+            }
+        }
+        NavigationBar {
+            val colors = NavigationBarItemDefaults.colors(
+                selectedTextColor = MaterialTheme.colorScheme.primary,
+                indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f),
+            )
+            listOf("推荐" to "荐", "缓存" to "存", "设置" to "设")
+                .forEachIndexed { index, (label, glyph) ->
+                    NavigationBarItem(
+                        selected = tab == index,
+                        onClick = { tab = index },
+                        icon = { Text(glyph, fontWeight = FontWeight.Bold) },
+                        label = { Text(label, fontSize = 11.sp) },
+                        colors = colors,
+                    )
+                }
+        }
+    }
+}
+
+private fun CachedMeta.toFeedItem(): FeedItem = FeedItem(
+    bvid = bvid,
+    cid = cid,
+    title = title,
+    pic = cover,
+    duration = duration,
+    owner = upName?.let { Owner(name = it) },
+)

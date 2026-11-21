@@ -1,0 +1,80 @@
+package app.bilibilisave.di
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import app.bilibilisave.core.net.BiliCookieJar
+import app.bilibilisave.core.net.BiliHttp
+import app.bilibilisave.core.net.WbiSigner
+import app.bilibilisave.core.model.FeedItem
+import app.bilibilisave.data.BiliApi
+import app.bilibilisave.media.cache.CacheSettings
+import app.bilibilisave.media.cache.CachedMetaStore
+import app.bilibilisave.media.cache.PrefetchQueue
+import app.bilibilisave.media.cache.PrefetchScheduler
+import app.bilibilisave.media.cache.VodCache
+import app.bilibilisave.media.cache.WatchHistory
+import okhttp3.OkHttpClient
+
+/**
+ * Minimal service locator. Koin is intentionally deferred until the module layout is split;
+ * there are only a handful of singletons right now.
+ */
+object ServiceLocator {
+
+    lateinit var cookieJar: BiliCookieJar
+        private set
+
+    lateinit var httpClient: OkHttpClient
+        private set
+
+    lateinit var wbiSigner: WbiSigner
+        private set
+
+    lateinit var api: BiliApi
+        private set
+
+    lateinit var settings: CacheSettings
+        private set
+
+    private lateinit var appContext: Context
+
+    @Volatile
+    private var initialized = false
+
+    fun init(context: Context) {
+        if (initialized) return
+        synchronized(this) {
+            if (initialized) return
+            val app = context.applicationContext
+            appContext = app
+            val prefs = app.getSharedPreferences("bili_cookies", Context.MODE_PRIVATE)
+            cookieJar = BiliCookieJar(prefs)
+            httpClient = BiliHttp.createClient(cookieJar)
+            wbiSigner = WbiSigner(httpClient)
+            api = BiliApi(httpClient, wbiSigner, cookieJar)
+            settings = CacheSettings.get(app)
+            VodCache.init(app, settings.quotaBytes)
+            CachedMetaStore.init(app)
+            WatchHistory.init(app)
+            PrefetchQueue.init(app)
+            initialized = true
+        }
+    }
+
+    /** Queues feed items for background prefetch (WorkManager). */
+    fun submitPrefetch(items: List<FeedItem>) {
+        if (!initialized) return
+        PrefetchScheduler.submit(appContext, items)
+    }
+
+    /** True when the active network is Wi-Fi or otherwise unmetered. */
+    fun isUnmetered(context: Context = appContext): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }
+}

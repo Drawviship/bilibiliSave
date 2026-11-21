@@ -1,0 +1,70 @@
+package app.bilibilisave.media.cache
+
+import android.content.Context
+import android.content.SharedPreferences
+
+/**
+ * User-tunable prefetch policy.
+ *
+ * Quota changes need a cache rebuild (`SimpleCache` sizing is fixed at construction), so the
+ * value is applied on next app start and the settings screen says so explicitly.
+ */
+class CacheSettings private constructor(private val prefs: SharedPreferences) {
+
+    var autoPrefetch: Boolean
+        get() = prefs.getBoolean(KEY_AUTO, true)
+        set(value) = prefs.edit().putBoolean(KEY_AUTO, value).apply()
+
+    /** How many cards from the head of each feed page are queued. */
+    var prefetchCount: Int
+        get() = prefs.getInt(KEY_COUNT, DEFAULT_COUNT)
+        set(value) = prefs.edit().putInt(KEY_COUNT, value).apply()
+
+    /** Videos longer than this are skipped (they would eat the whole quota). */
+    var maxDurationMinutes: Int
+        get() = prefs.getInt(KEY_MAX_DURATION, DEFAULT_MAX_DURATION)
+        set(value) = prefs.edit().putInt(KEY_MAX_DURATION, value).apply()
+
+    /** Only prefetch on unmetered/Wi-Fi networks. */
+    var wifiOnly: Boolean
+        get() = prefs.getBoolean(KEY_WIFI_ONLY, true)
+        set(value) = prefs.edit().putBoolean(KEY_WIFI_ONLY, value).apply()
+
+    /** Disk quota in GB. */
+    var quotaGb: Int
+        get() = prefs.getInt(KEY_QUOTA_GB, DEFAULT_QUOTA_GB)
+        set(value) = prefs.edit().putInt(KEY_QUOTA_GB, value).apply()
+
+    /** Drop the cached file as soon as the video has been watched. */
+    var deleteAfterWatch: Boolean
+        get() = prefs.getBoolean(KEY_DELETE_AFTER_WATCH, false)
+        set(value) = prefs.edit().putBoolean(KEY_DELETE_AFTER_WATCH, value).apply()
+
+    val quotaBytes: Long get() = quotaGb.toLong() * 1024 * 1024 * 1024
+
+    companion object {
+        private const val KEY_AUTO = "auto_prefetch"
+        private const val KEY_COUNT = "prefetch_count"
+        private const val KEY_MAX_DURATION = "max_duration_minutes"
+        private const val KEY_WIFI_ONLY = "wifi_only"
+        private const val KEY_QUOTA_GB = "quota_gb"
+        private const val KEY_DELETE_AFTER_WATCH = "delete_after_watch"
+
+        const val DEFAULT_COUNT = 8
+        const val DEFAULT_MAX_DURATION = 20
+        const val DEFAULT_QUOTA_GB = 3
+
+        val COUNT_OPTIONS = listOf(3, 5, 8, 12)
+        val DURATION_OPTIONS = listOf(10, 20, 30, 60)
+        val QUOTA_OPTIONS = listOf(1, 2, 3, 5, 10)
+
+        @Volatile
+        private var instance: CacheSettings? = null
+
+        fun get(context: Context): CacheSettings = instance ?: synchronized(this) {
+            instance ?: CacheSettings(
+                context.applicationContext.getSharedPreferences("bili_cache_settings", Context.MODE_PRIVATE),
+            ).also { instance = it }
+        }
+    }
+}

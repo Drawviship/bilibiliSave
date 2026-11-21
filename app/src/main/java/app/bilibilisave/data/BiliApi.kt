@@ -1,0 +1,188 @@
+package app.bilibilisave.data
+
+import app.bilibilisave.core.model.FeedItem
+import app.bilibilisave.core.model.PlayInfo
+import app.bilibilisave.core.net.ApiResponse
+import app.bilibilisave.core.net.BiliApiException
+import app.bilibilisave.core.net.BiliConstants
+import app.bilibilisave.core.net.BiliCookieJar
+import app.bilibilisave.core.net.BiliCrypto
+import app.bilibilisave.core.net.BiliJson
+import app.bilibilisave.core.net.WbiSigner
+import app.bilibilisave.core.net.await
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import okhttp3.FormBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+
+/**
+ * Thin typed wrapper over the REST endpoints the app needs.
+ *
+ * The feed + playurl endpoints go through WBI signing; a handful of endpoints
+ * (`finger/spi`) are unsigned.
+ */
+class BiliApi(
+    private val client: OkHttpClient,
+    private val wbi: WbiSigner,
+    private val cookieJar: BiliCookieJar,
+) {
+
+    @Serializable
+    private data class FingerData(
+        @SerialName("b_3") val buvid3: String? = null,
+        @SerialName("b_4") val buvid4: String? = null,
+    )
+
+    @Serializable
+    private data class RcmdData(
+        val item: List<FeedItem> = emptyList(),
+    )
+
+    @Serializable
+    private data class TicketData(
+        val ticket: String? = null,
+        val created_at: Long = 0,
+        val ttl: Long = 0,
+    )
+
+    /**
+     * Best-effort "act like a coherent web client" setup.
+     *
+     * Everything here is what Bilibili's own front-end does: fetch `buvid3/4`, mint a stable
+     * `_uuid`, and obtain a `bili_ticket`. It lowers the chance of tripping risk control, it is
+     * not an attempt to defeat it — a real challenge still surfaces as an error to the user.
+     */
+    suspend fun ensureAuth() {
+        ensureBuvid()
+        ensureUuid()
+        ensureTicket()
+    }
+
+    /** Fetches and stores `buvid3`/`buvid4` once per install. */
+    suspend fun ensureBuvid() {
+        if (cookieJar.has("buvid3")) return
+        val request = Request.Builder()
+            .url("${BiliConstants.API_HOST}/x/frontend/finger/spi")
+            .get()
+            .build()
+        val body = client.newCall(request).await().use { response ->
+            if (!response.isSuccessful) return
+            response.body.string()
+        }
+        val parsed = runCatching {
+            BiliJson.decodeFromString<ApiResponse<FingerData>>(body)
+        }.getOrNull() ?: return
+        val data = parsed.data ?: return
+        val values = buildMap {
+            data.buvid3?.takeIf { it.isNotBlank() }?.let { put("buvid3", it) }
+            data.buvid4?.takeIf { it.isNotBlank() }?.let { put("buvid4", it) }
+        }
+        if (values.isNotEmpty()) cookieJar.putAll(values)
+    }
+
+    /** Stable `_uuid` cookie, same shape the web client keeps. Generated once per install. */
+    private fun ensureUuid() {
+        if (cookieJar.has("_uuid")) return
+        val uuid = java.util.UUID.randomUUID().toString().uppercase()
+        val suffix = (System.currentTimeMillis() % 100000).toString().padStart(5, '0')
+        cookieJar.put("_uuid", "$uuid$suffix" + "infoc")
+    }
+
+    /**
+     * Mints a `bili_ticket` (3-day JWT-ish token) which measurably reduces `-352` risk.
+     * Requires a logged-in cookie (`bili_jct`); silently skipped otherwise.
+     */
+    private suspend fun ensureTicket() {
+        if (cookieJar.has("bili_ticket")) return
+        val csrf = cookieJar["bili_jct"] ?: return
+        val ts = System.currentTimeMillis() / 1000
+        val hexsign = BiliCrypto.hmacSha256Hex(TICKET_HMAC_KEY, "ts$ts")
+        val form = FormBody.Builder()
+            .add("key_id", "ec02")
+            .add("hexsign", hexsign)
+            .add("context[ts]", ts.toString())
+            .add("csrf", csrf)
+            .build()
+        val request = Request.Builder()
+            .url("${BiliConstants.API_HOST}/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket")
+            .post(form)
+            .build()
+        val body = runCatching {
+            client.newCall(request).await().use { it.body.string() }
+        }.getOrNull() ?: return
+        val parsed = runCatching {
+            BiliJson.decodeFromString<ApiResponse<TicketData>>(body)
+        }.getOrNull() ?: return
+        if (parsed.code != 0) return
+        val data = parsed.data ?: return
+        val ticket = data.ticket?.takeIf { it.isNotBlank() } ?: return
+        cookieJar.put("bili_ticket", ticket)
+        val ttl = data.ttl.takeIf { it > 0 } ?: 259200L
+        cookieJar.put("bili_ticket_expires", (ts + ttl).toString())
+    }
+
+    /**
+     * Home recommendation feed. [freshIdx] acts as the page cursor: increment it for every
+     * "load more" request so the server returns a fresh batch instead of repeats.
+     */    suspend fun recommend(freshIdx: Int, pageSize: Int = 12): List<FeedItem> {
+        val params = mapOf(
+            "web_location" to BiliConstants.WEB_LOCATION_RCMD,
+            "feed_version" to "V8",
+            "ps" to pageSize.toString(),
+            "fresh_type" to "4",
+            "fresh_idx" to freshIdx.toString(),
+            "fresh_idx_1h" to freshIdx.toString(),
+            "brush" to "0",
+            "y_num" to "0",
+            "last_y_num" to "0",
+            "homepage_ver" to "1",
+            "screen" to "1920-1080",
+            "seo_info" to "",
+        )
+        val query = wbi.signQuery(params)
+        val url = "${BiliConstants.API_HOST}/x/web-interface/wbi/index/top/feed/rcmd?$query"
+        val parsed = get<ApiResponse<RcmdData>>(url)
+        return parsed.data?.item.orEmpty().filter { it.isVideo }
+    }
+
+    /**
+     * Resolves a DASH playback manifest.
+     *
+     * [qn] 127 asks for the best available; the server downgrades when the account is not
+     * entitled. `fnval=4048` == DASH + HDR + 4K + Dolby audio + Dolby vision + 8K + AV1 flags.
+     */
+    suspend fun playUrl(bvid: String, cid: Long, qn: Int = 127): PlayInfo {
+        val params = mapOf(
+            "bvid" to bvid,
+            "cid" to cid.toString(),
+            "qn" to qn.toString(),
+            "fnval" to "4048",
+            "fnver" to "0",
+            "fourk" to "1",
+            "otype" to "json",
+        )
+        val query = wbi.signQuery(params)
+        val url = "${BiliConstants.API_HOST}/x/player/wbi/playurl?$query"
+        val parsed = get<ApiResponse<PlayInfo>>(url)
+        if (parsed.code != 0) {
+            throw BiliApiException(parsed.code, parsed.message)
+        }
+        return parsed.data ?: throw BiliApiException(-1, "playurl returned no data")
+    }
+
+    private suspend inline fun <reified T> get(url: String): T {
+        val request = Request.Builder().url(url).get().build()
+        val body = client.newCall(request).await().use { response ->
+            if (!response.isSuccessful) {
+                throw BiliApiException(response.code, "http ${response.code}")
+            }
+            response.body.string()
+        }
+        return BiliJson.decodeFromString<T>(body)
+    }
+
+    private companion object {
+        const val TICKET_HMAC_KEY = "XgwSnGZ1p"
+    }
+}

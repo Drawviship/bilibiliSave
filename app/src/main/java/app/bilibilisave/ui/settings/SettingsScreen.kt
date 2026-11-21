@@ -1,0 +1,233 @@
+package app.bilibilisave.ui.settings
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import app.bilibilisave.BuildConfig
+import app.bilibilisave.di.ServiceLocator
+import app.bilibilisave.media.cache.CacheSettings
+import app.bilibilisave.ui.formatBytes
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen() {
+    val settings = ServiceLocator.settings
+    var autoPrefetch by remember { mutableStateOf(settings.autoPrefetch) }
+    var wifiOnly by remember { mutableStateOf(settings.wifiOnly) }
+    var count by remember { mutableIntStateOf(settings.prefetchCount) }
+    var maxDuration by remember { mutableIntStateOf(settings.maxDurationMinutes) }
+    var quotaGb by remember { mutableIntStateOf(settings.quotaGb) }
+    var deleteAfterWatch by remember { mutableStateOf(settings.deleteAfterWatch) }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("设置", fontWeight = FontWeight.Bold) },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    titleContentColor = MaterialTheme.colorScheme.onBackground,
+                ),
+            )
+        },
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+        ) {
+            SectionTitle("自动预缓存")
+
+            SwitchRow(
+                title = "推荐流自动预缓存",
+                subtitle = "刷新推荐流后，把队首几条视频整条下载到本地，点开秒开、断网可看",
+                checked = autoPrefetch,
+                onCheckedChange = {
+                    autoPrefetch = it
+                    settings.autoPrefetch = it
+                },
+            )
+
+            SwitchRow(
+                title = "仅 Wi-Fi 预缓存",
+                subtitle = "关闭后移动网络下也会预取，注意流量",
+                checked = wifiOnly,
+                onCheckedChange = {
+                    wifiOnly = it
+                    settings.wifiOnly = it
+                },
+            )
+
+            SwitchRow(
+                title = "看完自动删除缓存",
+                subtitle = "视频看过后立即释放磁盘；关闭则移到「已看」，手动清理",
+                checked = deleteAfterWatch,
+                onCheckedChange = {
+                    deleteAfterWatch = it
+                    settings.deleteAfterWatch = it
+                },
+            )
+
+            OptionRow(
+                title = "每次预取条数",
+                subtitle = "推荐流每页刷新时排队的视频数量",
+                options = CacheSettings.COUNT_OPTIONS.map { "$it 条" },
+                selectedIndex = CacheSettings.COUNT_OPTIONS.indexOf(count).coerceAtLeast(0),
+                onSelect = { index ->
+                    count = CacheSettings.COUNT_OPTIONS[index]
+                    settings.prefetchCount = count
+                },
+            )
+
+            OptionRow(
+                title = "单条时长上限",
+                subtitle = "超过该时长的视频不预取（太占空间）",
+                options = CacheSettings.DURATION_OPTIONS.map { "$it 分钟" },
+                selectedIndex = CacheSettings.DURATION_OPTIONS.indexOf(maxDuration).coerceAtLeast(0),
+                onSelect = { index ->
+                    maxDuration = CacheSettings.DURATION_OPTIONS[index]
+                    settings.maxDurationMinutes = maxDuration
+                },
+            )
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+            SectionTitle("磁盘")
+
+            OptionRow(
+                title = "缓存配额",
+                subtitle = "改动需要重启 App 生效（缓存实例在启动时创建）",
+                options = CacheSettings.QUOTA_OPTIONS.map { "$it GB" },
+                selectedIndex = CacheSettings.QUOTA_OPTIONS.indexOf(quotaGb).coerceAtLeast(0),
+                onSelect = { index ->
+                    quotaGb = CacheSettings.QUOTA_OPTIONS[index]
+                    settings.quotaGb = quotaGb
+                },
+            )
+
+            Text(
+                text = "当前实际占用：${formatBytes(app.bilibilisave.media.cache.VodCache.sizeBytes())}",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+            SectionTitle("关于")
+
+            InfoRow("版本", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+            InfoRow("用途", "个人自用，不公开分发")
+            InfoRow("播放内核", "media3 / ExoPlayer")
+            InfoRow("缓存方式", "SimpleCache + LRU（只存字节，URL 不持久化）")
+
+            Text(
+                text = "B 站接口与鉴权机制可能随时变化；遇到 -352 风控会直接报错，不做绕过。",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(top = 16.dp, bottom = 24.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun SectionTitle(text: String) {
+    Text(
+        text = text,
+        color = MaterialTheme.colorScheme.primary,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier.padding(top = 8.dp, bottom = 6.dp),
+    )
+}
+
+@Composable
+private fun SwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, color = MaterialTheme.colorScheme.onBackground, fontSize = 14.sp)
+            Text(subtitle, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun OptionRow(
+    title: String,
+    subtitle: String,
+    options: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+) {
+    Column(modifier = Modifier.padding(vertical = 8.dp)) {
+        Text(title, color = MaterialTheme.colorScheme.onBackground, fontSize = 14.sp)
+        Text(subtitle, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
+        Row(
+            modifier = Modifier.padding(top = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            options.forEachIndexed { index, label ->
+                FilterChip(
+                    selected = index == selectedIndex,
+                    onClick = { onSelect(index) },
+                    label = { Text(label, fontSize = 12.sp) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun InfoRow(label: String, value: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+    ) {
+        Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
+        Text(
+            value,
+            color = MaterialTheme.colorScheme.onBackground,
+            fontSize = 12.sp,
+            modifier = Modifier.padding(start = 12.dp),
+        )
+    }
+}
