@@ -21,11 +21,14 @@ data class PrefetchJob(
     val duration: Long = 0,
     val priority: Int = 0,
     val enqueuedAt: Long = 0,
+    /** Which feed produced this job; the queue is reset when the feed source changes. */
+    val source: String = "pc",
 )
 
 object PrefetchQueue {
 
     private const val KEY = "prefetch_queue_v1"
+    private const val KEY_SOURCE = "queue_source"
 
     /**
      * Hard cap on queued jobs. The ad-driven feed can be refreshed repeatedly, so without this
@@ -52,8 +55,24 @@ object PrefetchQueue {
     }
 
     /** Adds feed items, de-duplicating against the queue and the on-disk cache. */
-    fun submit(context: Context, items: List<FeedItem>, limit: Int, maxDurationSeconds: Long) {
+    fun submit(
+        context: Context,
+        items: List<FeedItem>,
+        limit: Int,
+        maxDurationSeconds: Long,
+        source: String,
+    ) {
         init(context)
+        val prefs = context.getSharedPreferences("bili_prefetch", Context.MODE_PRIVATE)
+        val previousSource = prefs.getString(KEY_SOURCE, null)
+        if (previousSource != null && previousSource != source) {
+            // Cache should follow the active feed. Switching PC <-> App must not keep pulling
+            // the other source's backlog in the background.
+            pending.clear()
+            failed.clear()
+        }
+        prefs.edit().putString(KEY_SOURCE, source).apply()
+
         val now = System.currentTimeMillis()
         items.asSequence()
             .filter { it.isVideo && it.cid > 0 }
@@ -78,6 +97,7 @@ object PrefetchQueue {
                     duration = item.durationSeconds,
                     priority = index,
                     enqueuedAt = now,
+                    source = source,
                 )
             }
         persist(context)

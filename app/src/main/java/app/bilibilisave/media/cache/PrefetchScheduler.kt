@@ -37,6 +37,7 @@ object PrefetchScheduler {
             items = items,
             limit = settings.prefetchCount,
             maxDurationSeconds = settings.maxDurationMinutes * 60L,
+            source = settings.feedSource.storageValue,
         )
         val queued = PrefetchQueue.pendingCount(context)
         Log.i(TAG, "queued=$queued")

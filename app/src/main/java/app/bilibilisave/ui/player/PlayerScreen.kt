@@ -41,6 +41,9 @@ import app.bilibilisave.di.ServiceLocator
 import app.bilibilisave.media.cache.CachedMetaStore
 import app.bilibilisave.media.cache.VodCache
 import app.bilibilisave.media.cache.WatchHistory
+import kotlinx.coroutines.delay
+
+private const val COMPLETE_RATIO = 0.9
 
 @OptIn(UnstableApi::class)
 @Composable
@@ -61,6 +64,21 @@ fun PlayerScreen(
 
     DisposableEffect(Unit) {
         onDispose { exoPlayer.release() }
+    }
+
+    // "Watched" means >=90% of the video, not merely opened. Only then may the auto-delete
+    // policy release the cached copy.
+    var completed by remember { mutableStateOf(false) }
+    LaunchedEffect(video.videoKey) {
+        while (true) {
+            delay(1500)
+            val duration = exoPlayer.duration
+            val position = exoPlayer.currentPosition
+            if (duration > 0 && position >= duration * COMPLETE_RATIO && !completed) {
+                completed = true
+                markCompleted(video.videoKey, duration)
+            }
+        }
     }
 
     LaunchedEffect(video.videoKey, video.cid) {
@@ -90,7 +108,7 @@ fun PlayerScreen(
                 isLoading = false
                 // Opening a video marks it watched: the prefetcher is a watch-ahead queue, so it
                 // must stop spending disk on things already consumed.
-                markWatchedIfNeeded(key, video)
+                markOpened(key, video)
             }
             .onFailure { error ->
                 // Offline / API failure: fall back to persisted playback metadata. The CDN URLs
@@ -104,7 +122,7 @@ fun PlayerScreen(
                     exoPlayer.prepare()
                     exoPlayer.play()
                     playingFromCache = true
-                    markWatchedIfNeeded(key, video)
+                    markOpened(key, video)
                 } else {
                     errorText = error.message ?: "播放地址获取失败"
                 }
@@ -222,11 +240,24 @@ fun PlayerScreen(
     }
 }
 
-/** Records the watch and, when enabled, frees the cached copy right away. */
-private fun markWatchedIfNeeded(videoKey: String, video: FeedItem) {
+/** Records that the video was opened; it does NOT free the cache yet. */
+private fun markOpened(videoKey: String, video: FeedItem) {
     WatchHistory.markWatched(
         bvid = videoKey,
+        progressMs = 0,
         durationMs = video.durationSeconds * 1000,
+    )
+}
+
+/**
+ * Only called once playback passes 90%: that is what "watched" means for the auto-delete policy.
+ * Opening a video for a few seconds must never release its cached copy.
+ */
+private fun markCompleted(videoKey: String, durationMs: Long) {
+    WatchHistory.markWatched(
+        bvid = videoKey,
+        progressMs = durationMs,
+        durationMs = durationMs,
     )
     if (ServiceLocator.settings.deleteAfterWatch) {
         CachedMetaStore.get(videoKey)?.let { VodCache.removeCached(it) }

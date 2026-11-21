@@ -80,8 +80,8 @@ fun CacheManagerScreen(
     val metas = remember(refreshKey) { CachedMetaStore.all() }
     val totalBytes = remember(refreshKey) { VodCache.sizeBytes() }
     val queued = remember(refreshKey) { PrefetchQueue.all(context).size }
-    val pending = remember(metas, refreshKey) { metas.filterNot { WatchHistory.isWatched(it.bvid) } }
-    val watched = remember(metas, refreshKey) { metas.filter { WatchHistory.isWatched(it.bvid) } }
+    val pending = remember(metas, refreshKey) { metas.filterNot { WatchHistory.isCompleted(it.bvid) } }
+    val watched = remember(metas, refreshKey) { metas.filter { WatchHistory.isCompleted(it.bvid) } }
     val quotaBytes = ServiceLocator.settings.quotaBytes
 
     val base = if (showWatched) watched else pending
@@ -117,7 +117,7 @@ fun CacheManagerScreen(
                         fontSize = 14.sp,
                     )
                     Text(
-                        text = "待看 ${pending.size} · 已看 ${watched.size}",
+                        text = "待看 ${pending.size} · 已看完 ${watched.size}",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 13.sp,
                     )
@@ -132,7 +132,8 @@ fun CacheManagerScreen(
                 )
                 Text(
                     text = buildString {
-                        append("只缓存还没看过的视频；看过后会移到「已看」")
+                        append("只缓存还没看过的视频；看到 90% 以上算已看")
+                        if (ServiceLocator.settings.deleteAfterWatch) append("，届时自动释放磁盘")
                         if (queued > 0) append("。后台还有 $queued 条待下载")
                     },
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -153,7 +154,7 @@ fun CacheManagerScreen(
                 FilterChip(
                     selected = showWatched,
                     onClick = { showWatched = true },
-                    label = { Text("已看 ${watched.size}") },
+                    label = { Text("已看完 ${watched.size}") },
                 )
                 FilterChip(
                     selected = sortBySize,
@@ -166,7 +167,7 @@ fun CacheManagerScreen(
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
                         text = if (showWatched) {
-                            "还没有已看过的缓存。看过的视频会出现在这里。"
+                            "还没有看完的缓存。看到 90% 以上的视频会出现在这里。"
                         } else {
                             "暂无待看缓存。回到推荐页刷新，会预缓存你还没看过的前几条。"
                         },
@@ -256,7 +257,7 @@ private fun CachedRow(
             )
             if (watched) {
                 Text(
-                    text = "已看",
+                    text = "已看完",
                     color = MaterialTheme.colorScheme.onPrimary,
                     fontSize = 9.sp,
                     modifier = Modifier

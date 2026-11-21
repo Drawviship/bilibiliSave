@@ -43,12 +43,25 @@ object WatchHistory {
 
     fun isWatched(bvid: String): Boolean = records.containsKey(bvid)
 
+    /**
+     * A video only counts as *finished* after 90% of its duration. Opening something for five
+     * seconds must not free (or reclassify) a cached copy.
+     */
+    fun isCompleted(bvid: String): Boolean {
+        val record = records[bvid] ?: return false
+        return record.durationMs > 0 && record.progressMs >= record.durationMs * COMPLETE_RATIO
+    }
+
+    /** Records an open. Progress is merged monotonically so a quick re-open cannot reset it. */
     fun markWatched(bvid: String, progressMs: Long = 0, durationMs: Long = 0) {
+        val existing = records[bvid]
+        val mergedDuration = durationMs.takeIf { it > 0 } ?: existing?.durationMs ?: 0L
+        val mergedProgress = maxOf(progressMs, existing?.progressMs ?: 0L)
         records[bvid] = WatchRecord(
             bvid = bvid,
             watchedAt = System.currentTimeMillis(),
-            progressMs = progressMs,
-            durationMs = durationMs,
+            progressMs = mergedProgress,
+            durationMs = mergedDuration,
         )
         persist()
     }
@@ -72,4 +85,6 @@ object WatchHistory {
         val raw = runCatching { BiliJson.encodeToString(records.toMap()) }.getOrNull() ?: return
         p.edit().putString(KEY, raw).apply()
     }
+
+    private const val COMPLETE_RATIO = 0.9
 }
