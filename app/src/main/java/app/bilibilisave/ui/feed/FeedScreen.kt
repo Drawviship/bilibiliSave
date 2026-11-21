@@ -2,6 +2,21 @@ package app.bilibilisave.ui.feed
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.draw.shadow
+import kotlin.math.sin
+import androidx.compose.foundation.Canvas
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshState
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -118,7 +133,18 @@ fun FeedScreen(
             )
         },
     ) { innerPadding ->
-        Box(
+        val pullState = rememberPullToRefreshState()
+        PullToRefreshBox(
+            isRefreshing = state.isRefreshing,
+            onRefresh = viewModel::refresh,
+            state = pullState,
+            indicator = {
+                BiliRefreshIndicator(
+                    state = pullState,
+                    isRefreshing = state.isRefreshing,
+                    modifier = Modifier.align(Alignment.TopCenter),
+                )
+            },
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
@@ -206,8 +232,86 @@ fun FeedScreen(
     }
 }
 
+/**
+ * Pull-to-refresh indicator: a ring that fills as the list is dragged down, then spins while the
+ * request is in flight.
+ *
+ * Drawn by hand instead of using `PullToRefreshDefaults.Indicator` because the default is a
+ * Material circle that does not match the pink accent, and because the drag distance has to drive
+ * the ring's sweep angle smoothly.
+ *
+ * Both the drag fraction and the rotation angle are read inside `graphicsLayer` / the draw scope,
+ * so dragging re-draws without recomposing the grid.
+ */
+/**
+ * Pull-to-refresh indicator: three pink dots bouncing inside a soft capsule.
+ *
+ * A progress ring was the first attempt and it read as a generic Material spinner — wrong accent,
+ * wrong weight, and its sweep angle had to be faked because `distanceFraction` is near zero for
+ * the first centimetres of the drag. A tiny bouncing-dots capsule follows the drag, pops when the
+ * gesture starts, and reads as "loading" without looking like every other app.
+ */
+@Composable
+private fun BiliRefreshIndicator(
+    state: PullToRefreshState,
+    isRefreshing: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val accent = MaterialTheme.colorScheme.primary
+    var phase by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(isRefreshing) {
+        if (!isRefreshing) {
+            phase = 0f
+            return@LaunchedEffect
+        }
+        while (true) {
+            withFrameNanos { }
+            phase = (phase + 0.18f) % TWO_PI
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .graphicsLayer {
+                val fraction = if (isRefreshing) 1f else state.distanceFraction.coerceIn(0f, 1f)
+                // Saturating curve so the capsule is visible from the very first pixel of drag.
+                val shown = (fraction * 1.6f).coerceIn(0f, 1f)
+                translationY = 18.dp.toPx() * shown
+                scaleX = 0.72f + 0.28f * shown
+                scaleY = 0.72f + 0.28f * shown
+                alpha = shown
+            }
+            .shadow(6.dp, RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(16.dp))
+            .background(MaterialTheme.colorScheme.surface)
+            .width(48.dp)
+            .height(30.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            repeat(3) { index ->
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .graphicsLayer {
+                            // Staggered phases make a wave; while merely dragging the dots only
+                            // breathe, so the capsule reads as "ready" rather than "busy".
+                            val amplitude = if (isRefreshing) 3.6f else 1.0f
+                            translationY = sin(phase + index * 0.9f) * amplitude.dp.toPx()
+                        }
+                        .background(accent, CircleShape),
+                )
+            }
+        }
+    }
+}
+
+private const val TWO_PI = 6.2831855f
+
 @Composable
 private fun DislikeDialog(
+
     item: FeedItem,
     onDismiss: () -> Unit,
     onBlockSimilar: () -> Unit,
