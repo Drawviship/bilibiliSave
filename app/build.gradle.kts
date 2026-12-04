@@ -1,3 +1,7 @@
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -15,8 +19,16 @@ android {
         applicationId = "app.bilibilisave"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.2.0"
+        // 版本号规则见 docs/VERSIONING.md：versionCode = major * 10000 + minor * 100 + patch。
+        // 修改 versionName 时必须同步修改 versionCode，并更新 CHANGELOG.md。
+        versionCode = 203
+        versionName = "0.2.3"
+
+        // Debug builds are installed many times a day during development. Without a stamp the
+        // 关于 page cannot tell yesterday's APK from the one just installed — the version number
+        // only moves when a release is cut.
+        val buildStamp = SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date())
+        buildConfigField("String", "BUILD_STAMP", "\"$buildStamp\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
