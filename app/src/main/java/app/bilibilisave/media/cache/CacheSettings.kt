@@ -30,6 +30,17 @@ class CacheSettings private constructor(private val prefs: SharedPreferences) {
         get() = prefs.getBoolean(KEY_WIFI_ONLY, true)
         set(value) = prefs.edit().putBoolean(KEY_WIFI_ONLY, value).apply()
 
+    /**
+     * Total connections the prefetcher may use for one video: `threads - 1` byte ranges for the
+     * video plus one stream for the audio. `1` disables range splitting entirely.
+     */
+    var downloadThreads: Int
+        get() = prefs.getInt(KEY_DOWNLOAD_THREADS, DEFAULT_DOWNLOAD_THREADS)
+            .coerceIn(1, MAX_DOWNLOAD_THREADS)
+        set(value) = prefs.edit()
+            .putInt(KEY_DOWNLOAD_THREADS, value.coerceIn(1, MAX_DOWNLOAD_THREADS))
+            .apply()
+
     /** Disk quota in GB. */
     var quotaGb: Int
         get() = prefs.getInt(KEY_QUOTA_GB, DEFAULT_QUOTA_GB)
@@ -80,12 +91,16 @@ class CacheSettings private constructor(private val prefs: SharedPreferences) {
         private const val KEY_DANMAKU = "danmaku_enabled"
         private const val KEY_COMMENT_MB = "comment_cache_mb"
         private const val KEY_UP_AVATAR = "cache_up_avatar"
+        private const val KEY_DOWNLOAD_THREADS = "download_threads"
 
         const val DEFAULT_COUNT = 8
         const val DEFAULT_MAX_DURATION = 20
         const val DEFAULT_QUOTA_GB = 3
         const val DEFAULT_COMMENT_MB = 50
+        const val DEFAULT_DOWNLOAD_THREADS = 4
+        const val MAX_DOWNLOAD_THREADS = 8
 
+        val THREAD_OPTIONS = listOf(1, 2, 4, 6, 8)
         val COUNT_OPTIONS = listOf(3, 5, 8, 12)
         val DURATION_OPTIONS = listOf(10, 20, 30, 60)
         val QUOTA_OPTIONS = listOf(1, 2, 3, 5, 10)

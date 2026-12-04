@@ -21,8 +21,8 @@ android {
         targetSdk = 36
         // 版本号规则见 docs/VERSIONING.md：versionCode = major * 10000 + minor * 100 + patch。
         // 修改 versionName 时必须同步修改 versionCode，并更新 CHANGELOG.md。
-        versionCode = 203
-        versionName = "0.2.3"
+        versionCode = 300
+        versionName = "0.3.0"
 
         // Debug builds are installed many times a day during development. Without a stamp the
         // 关于 page cannot tell yesterday's APK from the one just installed — the version number

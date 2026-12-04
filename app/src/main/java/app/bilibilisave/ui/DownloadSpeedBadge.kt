@@ -22,8 +22,20 @@ import app.bilibilisave.media.cache.DownloadMeter
 import kotlinx.coroutines.delay
 
 /** One sample of the prefetcher's throughput, polled while a screen is visible. */
-data class DownloadSpeed(val active: Boolean, val bytesPerSecond: Long) {
+data class DownloadSpeed(
+    val active: Boolean,
+    val bytesPerSecond: Long,
+    val doneBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+) {
     val text: String get() = formatSpeed(bytesPerSecond)
+
+    /** "12.3 MB / 48.0 MB", or null while the track sizes are still unknown. */
+    val progressText: String?
+        get() = if (totalBytes <= 0L) null else "${formatBytes(doneBytes)} / ${formatBytes(totalBytes)}"
+
+    val fraction: Float
+        get() = if (totalBytes <= 0L) 0f else (doneBytes.toFloat() / totalBytes).coerceIn(0f, 1f)
 }
 
 /**
@@ -35,14 +47,19 @@ data class DownloadSpeed(val active: Boolean, val bytesPerSecond: Long) {
 fun rememberDownloadSpeed(): DownloadSpeed {
     var active by remember { mutableStateOf(DownloadMeter.isActive) }
     var speed by remember { mutableLongStateOf(DownloadMeter.bytesPerSecond()) }
+    var done by remember { mutableLongStateOf(0L) }
+    var total by remember { mutableLongStateOf(0L) }
     LaunchedEffect(Unit) {
         while (true) {
             active = DownloadMeter.isActive
             speed = DownloadMeter.bytesPerSecond()
+            val progress = DownloadMeter.progress()
+            done = progress?.doneBytes ?: 0L
+            total = progress?.totalBytes ?: 0L
             delay(700)
         }
     }
-    return DownloadSpeed(active, speed)
+    return DownloadSpeed(active, speed, done, total)
 }
 
 /**

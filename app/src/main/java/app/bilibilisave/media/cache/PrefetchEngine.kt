@@ -7,6 +7,8 @@ import app.bilibilisave.core.model.Comment
 import app.bilibilisave.core.model.FeedItem
 import app.bilibilisave.core.net.BiliApiException
 import app.bilibilisave.data.BiliApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import okhttp3.OkHttpClient
 
@@ -21,8 +23,19 @@ object PrefetchEngine {
 
     private const val TAG = "PrefetchEngine"
 
-    /** Returns true when the video is fully cached and metadata was written. */
-    suspend fun prefetchOne(job: PrefetchJob, api: BiliApi, client: OkHttpClient): Boolean {
+    /**
+     * Downloads one video and records its metadata.
+     *
+     * [threads] is the total number of connections the two tracks may open together: the video
+     * gets `threads - 1` byte ranges in parallel and the audio one stream, so neither track waits
+     * for the other. `1` keeps the old strictly sequential, one-connection-at-a-time path.
+     */
+    suspend fun prefetchOne(
+        job: PrefetchJob,
+        api: BiliApi,
+        client: OkHttpClient,
+        threads: Int = CacheSettings.DEFAULT_DOWNLOAD_THREADS,
+    ): Boolean {
         if (!VodCache.isInitialized()) return false
         val existing = CachedMetaStore.get(job.bvid)
         if (existing != null) {
@@ -37,7 +50,7 @@ object PrefetchEngine {
             CachedMetaStore.remove(job.bvid)
         }
         // Both tracks stay protected until the metadata row is written; releasing after each
-        // `downloadTrack` would leave the finished track unprotected while the other one downloads.
+        // track would leave the finished track unprotected while the other one downloads.
         val protectedKeys = ArrayList<String>(2)
         DownloadMeter.begin(job.title ?: job.bvid)
         val now = System.currentTimeMillis()
@@ -51,14 +64,63 @@ object PrefetchEngine {
             val videoKey = VodCache.videoKey(job.bvid, job.cid, video.id)
             VodCache.protectKey(videoKey)
             protectedKeys += videoKey
-            VodCache.downloadTrack(client, video.url, videoKey) { DownloadMeter.onBytes(it) }
 
             val audio = VodCache.pickAudio(info)
             val audioKey = audio?.let {
                 VodCache.audioKey(job.bvid, job.cid, it.id).also { key ->
                     VodCache.protectKey(key)
                     protectedKeys += key
-                    VodCache.downloadTrack(client, it.url, key) { DownloadMeter.onBytes(it) }
+                }
+            }
+            val audioUrl = audio?.url
+
+            // Ask both CDNs for their sizes at once: the total drives the progress line, and the
+            // downloader uses the same probe to decide whether byte ranges are honoured at all.
+            val (videoProbe, audioProbe) = coroutineScope {
+                val videoJob = async { TrackDownloader.probe(client, video.url) }
+                val audioJob = audioUrl?.let { url -> async { TrackDownloader.probe(client, url) } }
+                videoJob.await() to audioJob?.await()
+            }
+            // The audio size is part of the same line: a total that only covers the video would
+            // hit 100% while the audio stream is still running.
+            val totalBytes = when {
+                videoProbe == null -> 0L
+                audioKey != null && audioProbe == null -> 0L
+                else -> videoProbe.totalBytes + (audioProbe?.totalBytes ?: 0L)
+            }
+            DownloadMeter.setTotal(totalBytes)
+            DownloadMeter.setDone(
+                VodCache.cachedSpanBytes(videoKey) +
+                    (audioKey?.let { VodCache.cachedSpanBytes(it) } ?: 0L),
+            )
+
+            if (threads <= 1 || audioUrl == null || audioKey == null) {
+                TrackDownloader.download(client, video.url, videoKey, videoProbe, 1) {
+                    DownloadMeter.onBytes(it)
+                }
+                if (audioUrl != null && audioKey != null) {
+                    TrackDownloader.download(client, audioUrl, audioKey, audioProbe, 1) {
+                        DownloadMeter.onBytes(it)
+                    }
+                }
+            } else {
+                coroutineScope {
+                    val videoJob = async {
+                        TrackDownloader.download(
+                            client,
+                            video.url,
+                            videoKey,
+                            videoProbe,
+                            parallelism = (threads - 1).coerceAtLeast(1),
+                        ) { DownloadMeter.onBytes(it) }
+                    }
+                    val audioJob = async {
+                        TrackDownloader.download(client, audioUrl, audioKey, audioProbe, 1) {
+                            DownloadMeter.onBytes(it)
+                        }
+                    }
+                    videoJob.await()
+                    audioJob.await()
                 }
             }
 
@@ -92,6 +154,9 @@ object PrefetchEngine {
 
             Log.i(TAG, "prefetched ${job.bvid}/${job.cid} (${video.height}p, ${video.codecs})")
             return true
+        } catch (e: TrackDownloader.YieldToPlayback) {
+            Log.i(TAG, "paused for playback ${job.bvid}")
+            return false
         } catch (e: BiliApiException) {
             Log.w(TAG, "api error ${e.code} for ${job.bvid}: ${e.rawMessage}")
             return false

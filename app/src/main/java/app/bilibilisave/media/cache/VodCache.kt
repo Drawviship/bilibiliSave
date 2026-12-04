@@ -3,7 +3,6 @@ package app.bilibilisave.media.cache
 import android.content.Context
 import android.util.Log
 import androidx.annotation.OptIn
-import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
@@ -132,7 +131,7 @@ object VodCache {
      * network, and asking for a fresh manifest first is what made offline playback wait for a
      * connect timeout before falling back.
      *
-     * `CachedMeta` is only written after [downloadTrack] returned successfully, so its presence
+     * `CachedMeta` is only written after both tracks finished downloading, so its presence
      * already implies a complete download; the byte check guards against a wiped cache directory.
      */
     fun isFullyCached(meta: CachedMeta): Boolean =
@@ -142,6 +141,17 @@ object VodCache {
     fun cachedBytes(key: String): Long =
         if (!initialized) 0L
         else runCatching { cache.getCachedBytes(key, 0, Long.MAX_VALUE) }.getOrDefault(0L)
+
+    /**
+     * Every byte on disk for [key], including spans after a hole.
+     *
+     * [cachedBytes] stops at the first missing range, which is what playback needs. A partially
+     * downloaded track written by [TrackDownloader] can have several committed ranges separated by
+     * holes; progress and resume calculations need all of them.
+     */
+    fun cachedSpanBytes(key: String): Long =
+        if (!initialized) 0L
+        else runCatching { cache.getCachedSpans(key).sumOf { it.length } }.getOrDefault(0L)
 
     /** Total on-disk size of one cached video (both tracks). */
     fun metaSizeBytes(meta: CachedMeta): Long =
@@ -246,44 +256,6 @@ object VodCache {
     }
 
     /**
-     * Blocking full-track download used by the prefetcher.
-     *
-     * Bytes are copied by hand instead of through `CacheWriter` only to have a per-chunk hook:
-     * [onBytes] is what [DownloadMeter] turns into the "下载速度" shown on the feed and cache
-     * screens. The data source still writes into the same `SimpleCache`, so the file ends up
-     * identical to a `CacheWriter` download.
-     */
-    fun downloadTrack(
-        client: OkHttpClient,
-        url: String,
-        key: String,
-        onBytes: ((Int) -> Unit)? = null,
-    ) {
-        val dataSource = CacheDataSource.Factory()
-            .setCache(cache)
-            .setUpstreamDataSourceFactory(upstreamFactory(client))
-            .setFlags(CacheDataSource.FLAG_BLOCK_ON_CACHE)
-            .createDataSource()
-        val spec = androidx.media3.datasource.DataSpec.Builder()
-            .setUri(url)
-            .setKey(key)
-            .build()
-        // `open` inside the try: it can throw (HTTP error, cancellation) and then the source was
-        // never released. The close below is a no-op on an unopened source.
-        try {
-            dataSource.open(spec)
-            val buffer = ByteArray(64 * 1024)
-            while (true) {
-                val read = dataSource.read(buffer, 0, buffer.size)
-                if (read == C.RESULT_END_OF_INPUT) break
-                if (read > 0) onBytes?.invoke(read)
-            }
-        } finally {
-            runCatching { dataSource.close() }
-        }
-    }
-
-    /**
      * Marks [key] as belonging to an in-flight prefetch job.
      *
      * Protection has to span the *whole* job, not one track: after the video track finishes and
@@ -299,7 +271,7 @@ object VodCache {
     }
 
     /**
-     * Keys currently being written by [downloadTrack]. Never garbage-collected by [reconcile].
+     * Keys currently being written by [TrackDownloader]. Never garbage-collected by [reconcile].
      */
     private val activeKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
 

@@ -3,6 +3,7 @@ package app.bilibilisave.core.net
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -51,12 +52,22 @@ object BiliHttp {
      * track takes minutes to download, so media must not inherit the API's 40 s budget: with the
      * shared client every track failed at exactly 40 s (`failed <bvid>: timeout` in the
      * prefetcher, buffering forever in the player) and had to be downloaded again from scratch.
-     * Everything else (connect/read/write timeouts, connection pool, dispatcher) is shared with
+     * Everything else (connect/read/write timeouts, connection pool) is shared with
      * [createClient], so a dead socket still fails instead of hanging.
+     *
+     * The dispatcher is **not** shared: OkHttp caps concurrent calls per host at 5, which would
+     * silently serialize the 4 MB range downloads back into five-at-a-time. A dedicated
+     * dispatcher keeps the API calls and the player on their own limits.
      */
     fun mediaClient(client: OkHttpClient): OkHttpClient =
         client.newBuilder()
             .callTimeout(0, TimeUnit.MILLISECONDS)
+            .dispatcher(
+                Dispatcher().apply {
+                    maxRequests = 64
+                    maxRequestsPerHost = 32
+                },
+            )
             .build()
 }
 

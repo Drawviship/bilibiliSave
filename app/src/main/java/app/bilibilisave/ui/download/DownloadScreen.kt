@@ -75,6 +75,7 @@ fun DownloadScreen(onBack: () -> Unit) {
     var quotaBytes by remember { mutableLongStateOf(settings.quotaBytes) }
     var autoPrefetch by remember { mutableStateOf(settings.autoPrefetch) }
     var wifiOnly by remember { mutableStateOf(settings.wifiOnly) }
+    var downloadThreads by remember { mutableIntStateOf(settings.downloadThreads) }
     var confirmClear by remember { mutableStateOf(false) }
     // Bumped after every explicit action so the "starting" state shows up immediately instead of
     // waiting for the next 2s poll.
@@ -86,6 +87,7 @@ fun DownloadScreen(onBack: () -> Unit) {
         quotaBytes = settings.quotaBytes
         autoPrefetch = settings.autoPrefetch
         wifiOnly = settings.wifiOnly
+        downloadThreads = settings.downloadThreads
     }
 
     LaunchedEffect(actionTick) {
@@ -156,6 +158,30 @@ fun DownloadScreen(onBack: () -> Unit) {
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(top = 2.dp),
                     )
+                    // "12.3 MB / 48.0 MB · 4 线程": lets the user see whether the extra
+                    // connections actually pay off before touching the setting.
+                    Text(
+                        text = buildString {
+                            speed.progressText?.let {
+                                append(it)
+                                append(" · ")
+                            }
+                            append("$downloadThreads 线程")
+                        },
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                    if (speed.progressText != null) {
+                        LinearProgressIndicator(
+                            progress = { speed.fraction },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
                 }
                 Text(
                     text = buildString {

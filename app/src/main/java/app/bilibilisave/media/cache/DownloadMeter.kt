@@ -29,6 +29,18 @@ object DownloadMeter {
     @Volatile
     private var title: String? = null
 
+    /** Size of both tracks, or `-1` until the probes answer. */
+    private var totalBytes = -1L
+
+    /** Cached bytes the job started from plus the network bytes written since. */
+    private var doneBytes = 0L
+
+    /** Progress of the current job, or null when there is nothing measurable to show. */
+    data class Progress(val doneBytes: Long, val totalBytes: Long) {
+        val fraction: Float
+            get() = if (totalBytes <= 0L) 0f else (doneBytes.toFloat() / totalBytes).coerceIn(0f, 1f)
+    }
+
     /** True between [begin] and [end]: a prefetch job is downloading video/audio right now. */
     val isActive: Boolean
         get() = running
@@ -41,6 +53,8 @@ object DownloadMeter {
         synchronized(lock) {
             running = true
             title = videoTitle
+            totalBytes = -1L
+            doneBytes = 0L
             // A new job starts from the current total, so the first sample of this job does not
             // include the bytes of the previous one.
             samples.clear()
@@ -57,11 +71,36 @@ object DownloadMeter {
         }
     }
 
+    /** Called once both track sizes are known; `-1`/`0` means "unknown, show no progress". */
+    fun setTotal(bytes: Long) {
+        synchronized(lock) {
+            totalBytes = if (bytes > 0) bytes else -1L
+        }
+    }
+
+    /**
+     * Seeds the progress with bytes that were already on disk before this job started, so a
+     * resumed download does not jump from 80% back to 0%.
+     */
+    fun setDone(bytes: Long) {
+        synchronized(lock) {
+            doneBytes = bytes.coerceAtLeast(0L)
+        }
+    }
+
+    fun progress(): Progress? {
+        synchronized(lock) {
+            if (!running || totalBytes <= 0L) return null
+            return Progress(doneBytes.coerceAtMost(totalBytes), totalBytes)
+        }
+    }
+
     /** Called from the download loop for every chunk copied out of the network. */
     fun onBytes(count: Int) {
         if (count <= 0) return
         synchronized(lock) {
             cumulativeBytes += count
+            doneBytes += count
             val now = System.currentTimeMillis()
             lastByteAt = now
             samples.addLast(longArrayOf(now, cumulativeBytes))

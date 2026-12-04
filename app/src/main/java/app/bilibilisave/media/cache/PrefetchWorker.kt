@@ -74,7 +74,13 @@ class PrefetchWorker(
                 refills++
                 continue
             }
-            val ok = PrefetchEngine.prefetchOne(job, ServiceLocator.api, ServiceLocator.mediaClient)
+            val ok = PrefetchEngine.prefetchOne(
+                job,
+                ServiceLocator.api,
+                ServiceLocator.mediaClient,
+                // Read per job: changing the setting applies to the next video, no restart.
+                threads = ServiceLocator.settings.downloadThreads,
+            )
             if (!ok) {
                 // Re-queue instead of dropping: `next()` already removed the job, and a transient
                 // throttle would otherwise make the "等待下载" row vanish without a cached video.
