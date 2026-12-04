@@ -1,6 +1,7 @@
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
@@ -10,10 +11,35 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
+// Release signing is local-only: `keystore.properties` and the keystore itself are
+// gitignored. When the file is absent (CI, a fresh clone) `assembleRelease` still
+// works but produces an unsigned APK instead of failing the build.
+val keystorePropertiesFile = rootProject.file("keystore.properties")
+val keystoreProperties: Properties = Properties()
+if (keystorePropertiesFile.exists()) {
+    val input: java.io.InputStream = keystorePropertiesFile.inputStream()
+    try {
+        keystoreProperties.load(input)
+    } finally {
+        input.close()
+    }
+}
+
 android {
     namespace = "app.bilibilisave"
     compileSdk = 37
     compileSdkMinor = 2
+
+    signingConfigs {
+        if (keystorePropertiesFile.exists()) {
+            create("release") {
+                storeFile = rootProject.file(keystoreProperties.getProperty("storeFile"))
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+            }
+        }
+    }
 
     defaultConfig {
         applicationId = "app.bilibilisave"
@@ -40,6 +66,9 @@ android {
         }
         release {
             isMinifyEnabled = false
+            if (keystorePropertiesFile.exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
