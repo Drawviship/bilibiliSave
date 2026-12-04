@@ -105,9 +105,14 @@ fun SettingsScreen(onOpenLogin: () -> Unit = {}) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
+                // Top inset only. The tab shell's NavigationBar already sits below this screen and
+                // handles the system gesture bar, so applying the Scaffold's *bottom* inset here
+                // took that space out of the scroll viewport a second time — the last rows could
+                // be scrolled to the edge of the inset and then sat under it, untappable.
+                .padding(top = innerPadding.calculateTopPadding())
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+                .padding(horizontal = 16.dp)
+                .padding(top = 8.dp, bottom = 24.dp),
         ) {
             AccountCard(account = account, onOpenLogin = onOpenLogin, onLogout = {
                 scope.launch {

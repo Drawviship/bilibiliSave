@@ -49,6 +49,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -278,11 +280,17 @@ fun PlayerBottomBar(
             // Tap toggles the layer, long-press opens the shielding sheet. Keeping the switch
             // and the settings in separate gestures is how the official player does it: a tap
             // should not cost a sheet round-trip just to mute the danmaku.
+            // Two controls, two intents: the 弹/禁 pill toggles the layer, the gear next to it
+            // opens the shielding sheet. Long-press on the pill is kept as a shortcut.
             ControlIcon(
                 text = if (danmakuEnabled) "弹" else "禁",
                 highlighted = danmakuEnabled,
                 onClick = onToggleDanmaku,
                 onLongClick = onOpenDanmakuSettings,
+            )
+            GlyphButton(
+                glyph = PlayerGlyph.SETTINGS,
+                onClick = onOpenDanmakuSettings,
             )
 
             SpeedMenu(current = speed, onSelect = onSelectSpeed)
@@ -333,7 +341,7 @@ private fun ControlIcon(
  * looked like a pair. Drawing both from the same 20dp box with the same fill and corner radius
  * makes them visually identical.
  */
-private enum class PlayerGlyph { PLAY, PAUSE, FULLSCREEN, EXIT_FULLSCREEN }
+private enum class PlayerGlyph { PLAY, PAUSE, FULLSCREEN, EXIT_FULLSCREEN, SETTINGS }
 
 @Composable
 private fun GlyphButton(
@@ -424,6 +432,38 @@ private fun DrawScope.drawPlayerGlyph(glyph: PlayerGlyph, tint: Color) {
                     cap = StrokeCap.Round,
                 )
             }
+        }
+
+        PlayerGlyph.SETTINGS -> {
+            // A gear drawn from eight teeth plus two rings: the material-icons artifact is not a
+            // dependency of this app, and a text "⚙" falls into the emoji font (coloured, wrong
+            // weight) on exactly the devices this player targets.
+            val cx = w / 2f
+            val cy = h / 2f
+            val ring = w * 0.30f
+            val toothWidth = w * 0.11f
+            val toothHeight = w * 0.16f
+            repeat(8) { index ->
+                rotate(degrees = index * 45f, pivot = Offset(cx, cy)) {
+                    drawRoundRect(
+                        color = tint,
+                        topLeft = Offset(cx - toothWidth / 2f, cy - ring - toothHeight * 0.62f),
+                        size = Size(toothWidth, toothHeight),
+                        cornerRadius = CornerRadius(toothWidth * 0.28f),
+                    )
+                }
+            }
+            drawCircle(
+                color = tint,
+                radius = ring,
+                center = Offset(cx, cy),
+                style = Stroke(width = w * 0.13f),
+            )
+            drawCircle(
+                color = tint,
+                radius = w * 0.13f,
+                center = Offset(cx, cy),
+            )
         }
     }
 }
