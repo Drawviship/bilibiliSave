@@ -1,7 +1,12 @@
 package app.bilibilisave.ui.feed
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.draw.shadow
@@ -32,7 +37,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -52,6 +57,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,7 +75,14 @@ import app.bilibilisave.core.model.FeedItem
 import app.bilibilisave.core.model.FeedSource
 import app.bilibilisave.core.model.formatCount
 import app.bilibilisave.core.model.formatDuration
+import app.bilibilisave.di.ServiceLocator
 import app.bilibilisave.ui.DownloadSpeedBadge
+import app.bilibilisave.ui.motion.BouncingDots
+import app.bilibilisave.ui.motion.LocalMotion
+import app.bilibilisave.ui.motion.Motion
+import app.bilibilisave.ui.motion.ShimmerBlock
+import app.bilibilisave.ui.motion.StaggeredEnter
+import app.bilibilisave.ui.motion.pressScale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -80,17 +93,28 @@ fun FeedScreen(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val gridState = rememberLazyGridState()
+    val motion = LocalMotion.current
     var dislikeTarget by remember { mutableStateOf<FeedItem?>(null) }
 
-    // Coming back from settings after switching PC/App: reload with the new source.
+    // Coming back from settings after switching PC/App: reload with the new source. This is the
+    // *only* thing entering the tab does; a plain return keeps the list and its scroll position.
     LaunchedEffect(Unit) {
         viewModel.refreshIfSourceChanged()
+        // Entering the tab no longer reloads the feed, so make sure the cache filler is alive:
+        // it tops the download queue up from the remaining disk budget while the user browses.
+        ServiceLocator.ensureCacheFiller()
     }
 
     // Bumped by the parent after login/logout, because the feed is personalised.
+    //
+    // `rememberSaveable` keeps the *handled* value across leaving the composition: without it
+    // this effect re-ran on every return from the player and jumped the grid back to the top
+    // (and reloaded the feed) once the key was non-zero — including on the offline list.
+    var handledRefreshKey by rememberSaveable { mutableStateOf(refreshKey) }
     LaunchedEffect(refreshKey) {
-        if (refreshKey > 0) {
-            gridState.scrollToItem(0)
+        if (refreshKey != handledRefreshKey) {
+            handledRefreshKey = refreshKey
+            if (state.items.isNotEmpty()) gridState.scrollToItem(0)
             viewModel.refresh()
         }
     }
@@ -155,14 +179,7 @@ fun FeedScreen(
                 .padding(innerPadding),
         ) {
             when {
-                state.items.isEmpty() && state.isLoading -> {
-                    CircularProgressIndicator(
-                        modifier = Modifier.align(Alignment.Center),
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-
-                state.items.isEmpty() && state.error != null -> {
+                state.items.isEmpty() && state.error != null && !state.isLoading -> {
                     Column(
                         modifier = Modifier.align(Alignment.Center),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -176,48 +193,83 @@ fun FeedScreen(
                 }
 
                 else -> {
-                    LazyVerticalGrid(
-                        state = gridState,
-                        columns = GridCells.Fixed(2),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
-                        items(state.items, key = { it.videoKey }) { item ->
-                            FeedCard(
-                                item = item,
-                                onClick = { onItemClick(item) },
-                                onLongClick = { dislikeTarget = item },
+                    // The skeleton is an overlay that fades out over the real grid instead of a
+                    // branch that is swapped for it: a `when` swap made the page flash empty for a
+                    // couple of frames between the last shimmer and the first card.
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        if (state.items.isNotEmpty()) {
+                            LazyVerticalGrid(
+                                state = gridState,
+                                columns = GridCells.Fixed(2),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.fillMaxSize(),
+                            ) {
+                                itemsIndexed(state.items, key = { _, item -> item.videoKey }) { index, item ->
+                                    // Placement is animated by the grid (smooth reflow when an item
+                                    // is blocked), while the entrance is owned by StaggeredEnter:
+                                    // running both would fade the same card in twice as slowly.
+                                    StaggeredEnter(
+                                        index = index,
+                                        modifier = Modifier.animateItem(
+                                            fadeInSpec = null,
+                                            fadeOutSpec = androidx.compose.animation.core.tween(140),
+                                            placementSpec = androidx.compose.animation.core.spring(
+                                                stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow,
+                                            ),
+                                        ),
+                                    ) {
+                                        FeedCard(
+                                            item = item,
+                                            onClick = { onItemClick(item) },
+                                            onLongClick = { dislikeTarget = item },
+                                        )
+                                    }
+                                }
+
+                                if (state.isLoadingMore) {
+                                    item(span = { GridItemSpan(maxLineSpan) }) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(16.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            BouncingDots()
+                                        }
+                                    }
+                                }
+
+                                if (state.error != null && state.items.isNotEmpty()) {
+                                    item(span = { GridItemSpan(maxLineSpan) }) {
+                                        Box(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = state.error ?: "",
+                                                color = MaterialTheme.colorScheme.error,
+                                                fontSize = 12.sp,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        AnimatedVisibility(
+                            visible = state.items.isEmpty() && state.isLoading,
+                            // Appear instantly (there is nothing underneath to cover), leave on a
+                            // fade that overlaps the first cards' own entrance.
+                            enter = EnterTransition.None,
+                            exit = fadeOut(motion.tweenSpec(220, easing = Motion.Eased)),
+                        ) {
+                            FeedSkeleton(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(MaterialTheme.colorScheme.background),
                             )
-                        }
-
-                        if (state.isLoadingMore) {
-                            item(span = { GridItemSpan(maxLineSpan) }) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(16.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
-                                }
-                            }
-                        }
-
-                        if (state.error != null && state.items.isNotEmpty()) {
-                            item(span = { GridItemSpan(maxLineSpan) }) {
-                                Box(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = state.error ?: "",
-                                        color = MaterialTheme.colorScheme.error,
-                                        fontSize = 12.sp,
-                                    )
-                                }
-                            }
                         }
                     }
                 }
@@ -318,6 +370,47 @@ private fun BiliRefreshIndicator(
 
 private const val TWO_PI = 6.2831855f
 
+/**
+ * Skeleton for the first load.
+ *
+ * The old centred spinner told the user nothing about what was coming and the grid popped in
+ * afterwards. Grey cards in the real layout keep the page stable: the covers' 16:9 boxes are the
+ * same size as the real ones, so nothing shifts when the data lands.
+ */
+@Composable
+private fun FeedSkeleton(modifier: Modifier = Modifier) {
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(2),
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = modifier,
+        userScrollEnabled = false,
+    ) {
+        items(6) {
+            Column {
+                ShimmerBlock(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 9f),
+                )
+                ShimmerBlock(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                        .height(12.dp),
+                )
+                ShimmerBlock(
+                    modifier = Modifier
+                        .fillMaxWidth(0.55f)
+                        .padding(top = 6.dp)
+                        .height(10.dp),
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun DislikeDialog(
 
@@ -362,11 +455,16 @@ private fun FeedCard(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
+    val interaction = remember { MutableInteractionSource() }
     Column(
-        modifier = Modifier.combinedClickable(
-            onClick = onClick,
-            onLongClick = onLongClick,
-        ),
+        modifier = Modifier
+            .pressScale(interaction)
+            .combinedClickable(
+                interactionSource = interaction,
+                indication = LocalIndication.current,
+                onClick = onClick,
+                onLongClick = onLongClick,
+            ),
     ) {
         Box(
             modifier = Modifier

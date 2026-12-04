@@ -5,15 +5,30 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.media.AudioManager
+import android.net.Uri
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.runtime.mutableIntStateOf
 import app.bilibilisave.core.model.Comment
 import app.bilibilisave.core.model.VideoDetail
@@ -75,10 +90,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -89,12 +102,17 @@ import app.bilibilisave.core.model.DanmakuParser
 import app.bilibilisave.core.model.FeedItem
 import app.bilibilisave.core.model.PlayInfo
 import app.bilibilisave.core.model.formatCount
+import app.bilibilisave.core.model.normalizeImageUrl
 import app.bilibilisave.di.ServiceLocator
 import app.bilibilisave.media.cache.CachedMeta
 import app.bilibilisave.media.cache.CachedMetaStore
 import app.bilibilisave.media.cache.DanmakuStore
 import app.bilibilisave.media.cache.VodCache
 import app.bilibilisave.media.cache.WatchHistory
+import app.bilibilisave.playback.PlaybackService
+import app.bilibilisave.playback.PlaybackSession
+import app.bilibilisave.ui.motion.LocalMotion
+import app.bilibilisave.ui.motion.Motion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -134,12 +152,7 @@ fun PlayerScreen(
     val scope = rememberCoroutineScope()
     val view = LocalView.current
 
-    val exoPlayer = remember {
-        ExoPlayer.Builder(context).build().apply {
-            playWhenReady = true
-            repeatMode = Player.REPEAT_MODE_OFF
-        }
-    }
+    val exoPlayer = remember(context) { PlaybackSession.player(context) }
 
     var isFullscreen by remember { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(true) }
@@ -167,6 +180,19 @@ fun PlayerScreen(
     var pendingDelete by remember { mutableStateOf(false) }
     var deleteDone by remember { mutableStateOf(false) }
 
+    // Double-tap feedback: a glyph that expands and fades out over the picture. `pulseToken` is
+    // the trigger (bumped on every double tap) and `pulseGlyph` is what that tap will do, because
+    // `isPlaying` still holds the pre-tap value when the animation starts.
+    val motion = LocalMotion.current
+    var pulseToken by remember { mutableIntStateOf(0) }
+    var pulseGlyph by remember { mutableStateOf("▶") }
+    val pulseProgress = remember { Animatable(0f) }
+    LaunchedEffect(pulseToken) {
+        if (pulseToken == 0) return@LaunchedEffect
+        pulseProgress.snapTo(0f)
+        pulseProgress.animateTo(1f, animationSpec = tween(380, easing = Motion.Eased))
+    }
+
     // True aspect ratio of the video (width / height), or null until the manifest/detail tells
     // us. It drives the player container shape and whether "fullscreen" means "rotate to
     // landscape" or "fill the screen upright"; guessing 16:9 up front made vertical uploads flip
@@ -184,6 +210,25 @@ fun PlayerScreen(
     var selectedTab by remember { mutableStateOf(PlayerTab.INTRO) }
     var detail by remember { mutableStateOf<VideoDetail?>(null) }
     var detailLoading by remember { mutableStateOf(false) }
+
+    // --- multi-part uploads ---------------------------------------------------------------
+    // `pages` comes from the view payload; feed cards only know the first part's cid. The picker
+    // is hidden for single-part videos, which is the overwhelming majority.
+    val pages = remember(detail) { detail?.pages.orEmpty().filter { it.cid > 0 } }
+    var selectedPage by remember(video.videoKey) { mutableIntStateOf(0) }
+    var showPagePicker by remember { mutableStateOf(false) }
+    LaunchedEffect(pages, resolvedCid) {
+        if (pages.isNotEmpty()) {
+            val index = pages.indexOfFirst { it.cid == resolvedCid }
+            if (index >= 0 && index != selectedPage) selectedPage = index
+        }
+    }
+    val pageLabel = if (pages.size > 1) "P${selectedPage + 1}/${pages.size}" else null
+    val openPagePicker: (() -> Unit)? = if (pages.size > 1) {
+        { showPagePicker = true }
+    } else {
+        null
+    }
 
     var comments by remember { mutableStateOf<List<Comment>>(emptyList()) }
     var commentTotal by remember { mutableIntStateOf(0) }
@@ -226,6 +271,9 @@ fun PlayerScreen(
             WindowInsets.displayCutout.getTop(this),
         ).toFloat()
     }
+    // Overlay chrome moves by a fixed 12dp, not a fraction of its own height: sliding a 90dp bar
+    // by half of it made the controls look like they were flying in from off-screen.
+    val controlOffsetPx = with(density) { 12.dp.roundToPx() }
 
     // The strip above the video is black, so the status bar icons must switch to light for the
     // duration of this screen and go back to the theme's dark icons afterwards.
@@ -269,7 +317,11 @@ fun PlayerScreen(
                 WindowCompat.getInsetsController(act.window, act.window.decorView)
                     .show(WindowInsetsCompat.Type.systemBars())
             }
-            exoPlayer.release()
+            // The screen dismisses playback (back / opening an uploader space), so the media
+            // session is no longer needed. The player itself is process-wide and is not released
+            // here: background playback hands it to PlaybackService instead of tearing it down.
+            exoPlayer.stop()
+            PlaybackService.stop(context)
         }
     }
 
@@ -301,24 +353,30 @@ fun PlayerScreen(
         controlsVisible = true
     }
 
-    // Pause when the app goes to the background; there is no background-playback service yet.
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_STOP -> if (exoPlayer.isPlaying) exoPlayer.pause()
-                else -> Unit
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
+    // Background playback: keep the stream running when the app leaves the foreground. The old
+    // behaviour paused on ON_STOP because there was no service; now MediaSessionService owns the
+    // notification and playback continues (and can be paused from the shade).
 
     BackHandler {
         if (isFullscreen) isFullscreen = false else onBack()
     }
 
     // --- playback ------------------------------------------------------------------------
+    // MediaSession metadata: what the notification and the lock screen show while playback
+    // continues in the background. Artwork is best-effort; the title and uploader are the part
+    // that actually matters.
+    val mediaMetadata = remember(video.videoKey) {
+        MediaMetadata.Builder()
+            .setTitle(video.title)
+            .setArtist(video.owner?.name)
+            .apply {
+                video.cover?.takeIf { it.isNotBlank() }?.let {
+                    setArtworkUri(Uri.parse(normalizeImageUrl(it)))
+                }
+            }
+            .build()
+    }
+
     suspend fun load(qn: Int, seekToMs: Long?, autoPlay: Boolean, cid: Long) {
         if (cid <= 0) {
             isLoading = false
@@ -331,11 +389,18 @@ fun PlayerScreen(
         // A complete cache hit needs no network at all. Asking for a fresh `playurl` first made
         // offline playback wait for a connect timeout before falling back to the local copy —
         // which is exactly the "cached videos open slowly when offline" symptom.
-        val cachedMeta = CachedMetaStore.get(videoKey)
+        //
+        // The cid check matters for multi-part uploads: `CachedMetaStore` keeps one row per video,
+        // so without it switching to part 2 would silently replay part 1's cached bytes.
+        val cachedMeta = CachedMetaStore.get(videoKey)?.takeIf { it.cid == cid }
         val canPlayLocal = cachedMeta != null && qn == 127 &&
             withContext(Dispatchers.IO) { VodCache.isFullyCached(cachedMeta) }
         if (cachedMeta != null && canPlayLocal) {
-            val localSource = VodCache.buildMediaSourceFromMeta(cachedMeta, ServiceLocator.mediaClient)
+            val localSource = VodCache.buildMediaSourceFromMeta(
+                cachedMeta,
+                ServiceLocator.mediaClient,
+                metadata = mediaMetadata,
+            )
             if (localSource != null) {
                 exoPlayer.setMediaSource(localSource)
                 exoPlayer.prepare()
@@ -369,6 +434,7 @@ fun PlayerScreen(
 
         runCatching { ServiceLocator.api.playUrl(videoKey, cid, qn) }
             .onSuccess { info ->
+                playingFromCache = false
                 currentPlayInfo = info
                 qualities = info.acceptDescription
                 qualityIds = info.acceptQuality
@@ -380,6 +446,7 @@ fun PlayerScreen(
                     client = ServiceLocator.mediaClient,
                     bvid = videoKey,
                     cid = cid,
+                    metadata = mediaMetadata,
                 )
                 if (source == null) {
                     errorText = "没有可用的播放地址（可能需要登录或该视频受限）"
@@ -411,9 +478,13 @@ fun PlayerScreen(
             .onFailure { error ->
                 // Offline / API failure: fall back to persisted metadata. A complete cache hit
                 // never touches the network, which is what makes airplane-mode playback work.
-                val meta = CachedMetaStore.get(videoKey)
+                val meta = CachedMetaStore.get(videoKey)?.takeIf { it.cid == cid }
                 val cachedSource = meta?.let {
-                    VodCache.buildMediaSourceFromMeta(it, ServiceLocator.mediaClient)
+                    VodCache.buildMediaSourceFromMeta(
+                        it,
+                        ServiceLocator.mediaClient,
+                        metadata = mediaMetadata,
+                    )
                 }
                 if (cachedSource != null) {
                     exoPlayer.setMediaSource(cachedSource)
@@ -452,6 +523,44 @@ fun PlayerScreen(
             }
     }
 
+    /**
+     * Switches to another part of a multi-part upload.
+     *
+     * The outgoing part's position is written to history first, then the source is replaced and
+     * reloaded from zero: resuming at the old part's timestamp would drop the user in the middle
+     * of the new one.
+     */
+    fun switchPage(index: Int) {
+        val page = pages.getOrNull(index) ?: return
+        if (page.cid <= 0) return
+        showPagePicker = false
+        if (page.cid == resolvedCid) return
+
+        val duration = exoPlayer.duration
+        val position = exoPlayer.currentPosition
+        if (duration > 0 && position > 0) {
+            WatchHistory.markWatched(
+                bvid = videoKey,
+                progressMs = position,
+                durationMs = duration,
+                title = video.title,
+                cover = video.cover,
+                upName = video.owner?.name,
+                cid = resolvedCid,
+            )
+        }
+        selectedPage = index
+        resolvedCid = page.cid
+        playingFromCache = false
+        errorText = null
+        danmakuItems = emptyList()
+        danmakuFromCache = false
+        exoPlayer.stop()
+        scope.launch {
+            load(qn = 127, seekToMs = 0, autoPlay = true, cid = page.cid)
+        }
+    }
+
     // Feed items from the uploader space carry no cid (the list endpoint does not return it),
     // so resolve it from the view payload before asking for a playback manifest.
     LaunchedEffect(videoKey, video.cid, reloadKey) {
@@ -482,8 +591,12 @@ fun PlayerScreen(
     LaunchedEffect(videoKey, resolvedCid) {
         val cid = resolvedCid
         if (cid <= 0) return@LaunchedEffect
+        // Metadata rows are keyed by video, not by part: without the cid check the danmaku
+        // loader would read another part's duration and decide "this part is cached" from the
+        // wrong entry.
+        val cachedForPart = CachedMetaStore.get(videoKey)?.takeIf { it.cid == cid }
         val durationSec = video.durationSeconds.takeIf { it > 0 }
-            ?: CachedMetaStore.get(videoKey)?.duration?.takeIf { it > 0 }
+            ?: cachedForPart?.duration?.takeIf { it > 0 }
             ?: currentPlayInfo?.timelength?.div(1000)
             ?: 0L
         val segments = if (durationSec > 0) {
@@ -495,7 +608,7 @@ fun PlayerScreen(
         // When the video itself is fully cached we are on the offline path: never block on a
         // danmaku request that would just sit in a connect timeout. Whatever the prefetcher
         // stored is what the user gets.
-        val offlineOnly = CachedMetaStore.get(videoKey)?.let { meta ->
+        val offlineOnly = cachedForPart?.let { meta ->
             withContext(Dispatchers.IO) { VodCache.isFullyCached(meta) }
         } == true
         for (index in 1..segments) {
@@ -694,6 +807,12 @@ fun PlayerScreen(
     // player just sits on a frozen frame until the buffer runs dry.
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                // Playback has started: bring up the media session so the stream survives the app
+                // going to the background and the notification can control it. Start is idempotent.
+                if (isPlaying) PlaybackService.start(context)
+            }
+
             override fun onPlayerError(error: PlaybackException) {
                 val networkRelated = error.errorCode ==
                     PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
@@ -861,7 +980,14 @@ fun PlayerScreen(
                         detectTapGestures(
                             onTap = { controlsVisible = !controlsVisible },
                             onDoubleTap = {
-                                if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                if (exoPlayer.isPlaying) {
+                                    exoPlayer.pause()
+                                    pulseGlyph = "❚❚"
+                                } else {
+                                    exoPlayer.play()
+                                    pulseGlyph = "▶"
+                                }
+                                pulseToken++
                                 controlsVisible = true
                             },
                             // Long-press = temporary 3x playback, like the official app. `onPress`
@@ -962,47 +1088,123 @@ fun PlayerScreen(
 
             // A player that shows nothing while it buffers reads as "frozen". Show what is
             // happening: resolving the manifest vs. waiting for the decoder to have data.
-            if (isLoading || isBuffering) {
+            OverlayVisibility(
+                visible = isLoading || isBuffering,
+                enter = fadeIn(motion.tweenSpec(Motion.Standard)) +
+                    scaleIn(motion.tweenSpec(Motion.Standard, easing = Motion.Decelerate), initialScale = 0.94f),
+                exit = fadeOut(motion.tweenSpec(Motion.Quick)) +
+                    scaleOut(motion.tweenSpec(Motion.Quick, easing = Motion.Accelerate), targetScale = 0.94f),
+                modifier = Modifier.align(Alignment.Center),
+            ) {
                 PlayerLoadingOverlay(
                     text = when {
                         !online -> "网络已断开，等待恢复…"
                         isLoading -> "正在解析播放地址…"
                         else -> "缓冲中…"
                     },
-                    modifier = Modifier.align(Alignment.Center),
+                    modifier = Modifier,
                 )
             }
 
-            gestureHint?.let { hint ->
-                GestureHint(text = hint, modifier = Modifier.align(Alignment.Center))
+            // The hint is a value that changes every frame while dragging, so only its
+            // visibility is animated — wrapping the text itself in a transition would restart an
+            // animation on every pointer event.
+            OverlayVisibility(
+                visible = gestureHint != null,
+                enter = fadeIn(motion.tweenSpec(Motion.Quick)) +
+                    scaleIn(motion.tweenSpec(Motion.Quick, easing = Motion.Decelerate), initialScale = 0.96f),
+                exit = fadeOut(motion.tweenSpec(Motion.Quick)) +
+                    scaleOut(motion.tweenSpec(Motion.Quick, easing = Motion.Accelerate), targetScale = 0.98f),
+                modifier = Modifier.align(Alignment.Center),
+            ) {
+                GestureHint(text = gestureHint.orEmpty(), modifier = Modifier)
+            }
+
+            // Double-tap play/pause feedback: the glyph pops and fades where the finger landed.
+            // Read inside `graphicsLayer` so the 460ms animation only invalidates the layer.
+            if (pulseToken > 0) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .graphicsLayer {
+                            val progress = pulseProgress.value
+                            alpha = (1f - progress * progress).coerceIn(0f, 1f)
+                            val scale = 0.72f + progress * 0.55f
+                            scaleX = scale
+                            scaleY = scale
+                        }
+                        .size(88.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.32f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(text = pulseGlyph, color = Color.White, fontSize = 26.sp)
+                }
             }
 
             // Long-press boost indicator: a pulsing pill in the top-right corner instead of a
             // bubble over the middle of the picture.
-            if (boosting) {
-                BoostBadge(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 10.dp),
-                )
+            OverlayVisibility(
+                visible = boosting,
+                enter = fadeIn(motion.tweenSpec(Motion.Quick)) +
+                    slideInVertically(motion.tweenSpec(Motion.Quick, easing = Motion.Decelerate)) { -controlOffsetPx },
+                exit = fadeOut(motion.tweenSpec(Motion.Quick)) +
+                    slideOutVertically(motion.tweenSpec(Motion.Quick, easing = Motion.Accelerate)) { -controlOffsetPx },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 10.dp),
+            ) {
+                BoostBadge(modifier = Modifier)
             }
 
-            if (controlsVisible) {
+            // Controls fade and slide against the picture edge instead of switching on. The top bar
+            // and the bottom bar are separate animations so each moves towards its own edge; a
+            // single cross-fade of the whole overlay made the scrubber appear to jump.
+            OverlayVisibility(
+                visible = controlsVisible,
+                enter = fadeIn(motion.tweenSpec(Motion.Quick)) +
+                    slideInVertically(motion.tweenSpec(Motion.Quick, easing = Motion.Decelerate)) { -controlOffsetPx },
+                exit = fadeOut(motion.tweenSpec(Motion.Standard, easing = Motion.Eased)) +
+                    slideOutVertically(motion.tweenSpec(Motion.Standard, easing = Motion.Accelerate)) { -controlOffsetPx },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    // Portrait already sits below the status bar strip; landscape fullscreen
+                    // keeps the punch-hole on one side and still needs the inset.
+                    .then(
+                        if (isFullscreen) {
+                            Modifier.windowInsetsPadding(WindowInsets.displayCutout)
+                        } else {
+                            Modifier
+                        },
+                    ),
+            ) {
                 PlayerTopBar(
                     title = video.title.orEmpty(),
                     onBack = { if (isFullscreen) isFullscreen = false else onBack() },
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        // Portrait already sits below the status bar strip; landscape fullscreen
-                        // keeps the punch-hole on one side and still needs the inset.
-                        .then(
-                            if (isFullscreen) {
-                                Modifier.windowInsetsPadding(WindowInsets.displayCutout)
-                            } else {
-                                Modifier
-                            },
-                        ),
+                    pageLabel = pageLabel,
+                    onOpenPages = openPagePicker,
+                    modifier = Modifier.fillMaxWidth(),
                 )
+            }
+
+            OverlayVisibility(
+                visible = controlsVisible,
+                enter = fadeIn(motion.tweenSpec(Motion.Quick)) +
+                    slideInVertically(motion.tweenSpec(Motion.Quick, easing = Motion.Decelerate)) { controlOffsetPx },
+                exit = fadeOut(motion.tweenSpec(Motion.Standard, easing = Motion.Eased)) +
+                    slideOutVertically(motion.tweenSpec(Motion.Standard, easing = Motion.Accelerate)) { controlOffsetPx },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    // Landscape fullscreen keeps the punch-hole on one side; the bar has to
+                    // stay out of it.
+                    .then(
+                        if (isFullscreen) {
+                            Modifier.windowInsetsPadding(WindowInsets.displayCutout)
+                        } else {
+                            Modifier
+                        },
+                    ),
+            ) {
                 PlayerBottomBar(
                     isPlaying = isPlaying,
                     positionMs = if (scrubbing) scrubTargetMs else positionMs,
@@ -1048,17 +1250,7 @@ fun PlayerScreen(
                         speed = value
                         exoPlayer.setPlaybackSpeed(value)
                     },
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        // Landscape fullscreen keeps the punch-hole on one side; the bar has to
-                        // stay out of it.
-                        .then(
-                            if (isFullscreen) {
-                                Modifier.windowInsetsPadding(WindowInsets.displayCutout)
-                            } else {
-                                Modifier
-                            },
-                        ),
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
             }
@@ -1120,6 +1312,15 @@ fun PlayerScreen(
                 }
             }
         }
+    }
+
+    if (showPagePicker && pages.size > 1) {
+        PagePickerDialog(
+            pages = pages,
+            selectedIndex = selectedPage,
+            onSelect = { switchPage(it) },
+            onDismiss = { showPagePicker = false },
+        )
     }
 }
 
@@ -1191,4 +1392,30 @@ private fun volumePercent(context: Context): Int {
     val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return 0
     val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
     return audio.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / max
+}
+
+/**
+ * Plain `AnimatedVisibility` for overlays drawn inside the player's Box.
+ *
+ * The player layout is `Column → Box`, so `ColumnScope` sits among the implicit receivers and the
+ * scoped overload of `AnimatedVisibility` wins resolution even though the current receiver is the
+ * Box (where `Modifier.align` only makes sense). Inside a plain composable the scoped overloads are
+ * not in scope at all, so this wrapper always resolves to the non-scoped one.
+ */
+@Composable
+private fun OverlayVisibility(
+    visible: Boolean,
+    modifier: Modifier = Modifier,
+    enter: EnterTransition = fadeIn(),
+    exit: ExitTransition = fadeOut(),
+    content: @Composable () -> Unit,
+) {
+    androidx.compose.animation.AnimatedVisibility(
+        visible = visible,
+        modifier = modifier,
+        enter = enter,
+        exit = exit,
+    ) {
+        content()
+    }
 }

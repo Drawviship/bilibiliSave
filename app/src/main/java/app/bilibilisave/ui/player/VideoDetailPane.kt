@@ -1,5 +1,14 @@
 package app.bilibilisave.ui.player
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -7,6 +16,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -16,6 +26,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -23,6 +35,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
@@ -34,6 +48,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -46,7 +62,11 @@ import app.bilibilisave.core.model.FeedItem
 import app.bilibilisave.core.model.VideoDetail
 import app.bilibilisave.core.model.formatCount
 import app.bilibilisave.media.cache.AvatarStore
+import app.bilibilisave.ui.motion.BouncingDots
+import app.bilibilisave.ui.motion.LocalMotion
+import app.bilibilisave.ui.motion.Motion
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -92,6 +112,28 @@ private fun TabLabel(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val motion = LocalMotion.current
+    val tint by animateColorAsState(
+        targetValue = if (active) {
+            MaterialTheme.colorScheme.primary
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+        },
+        animationSpec = motion.tweenSpec(Motion.Standard, easing = Motion.Eased),
+        label = "tabTint",
+    )
+    // The underline grows out of the label instead of blinking in: the tab row is the only
+    // navigation on the player, so the movement is what tells the user which pane is active.
+    val underlineWidth by animateDpAsState(
+        targetValue = if (active) 18.dp else 0.dp,
+        animationSpec = motion.tweenSpec(Motion.Standard, easing = Motion.Decelerate),
+        label = "tabUnderlineWidth",
+    )
+    val underlineAlpha by animateFloatAsState(
+        targetValue = if (active) 1f else 0f,
+        animationSpec = motion.tweenSpec(Motion.Standard, easing = Motion.Eased),
+        label = "tabUnderlineAlpha",
+    )
     Column(
         modifier = modifier
             .clickable(onClick = onClick)
@@ -100,11 +142,7 @@ private fun TabLabel(
     ) {
         Text(
             text = text,
-            color = if (active) {
-                MaterialTheme.colorScheme.primary
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            },
+            color = tint,
             fontSize = 14.sp,
             fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
         )
@@ -112,9 +150,9 @@ private fun TabLabel(
         Box(
             modifier = Modifier
                 .height(2.dp)
-                .width(18.dp)
+                .width(underlineWidth)
                 .clip(RoundedCornerShape(1.dp))
-                .background(if (active) MaterialTheme.colorScheme.primary else Color.Transparent),
+                .background(MaterialTheme.colorScheme.primary.copy(alpha = underlineAlpha)),
         )
     }
 }
@@ -269,11 +307,15 @@ fun CommentPane(
     if (comments.isEmpty()) {
         Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             when {
-                loading -> CircularProgressIndicator(
-                    modifier = Modifier.size(24.dp),
-                    strokeWidth = 2.dp,
-                    color = MaterialTheme.colorScheme.primary,
-                )
+                loading -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    BouncingDots(dotSize = 5.dp, spacing = 5.dp)
+                    androidx.compose.material3.Text(
+                        text = "正在加载评论",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(top = 10.dp),
+                    )
+                }
 
                 error != null -> Text(
                     text = error,
@@ -369,6 +411,7 @@ fun CommentPane(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CommentRow(
     comment: Comment,
@@ -381,7 +424,39 @@ private fun CommentRow(
     // cache), so offline they simply fail. When that happens the slot is removed entirely
     // instead of leaving an empty grey circle behind.
     var avatarFailed by remember(comment.rpid) { mutableStateOf(false) }
-    Row(modifier = Modifier.padding(vertical = 8.dp)) {
+    val motion = LocalMotion.current
+    val bringIntoView = remember { BringIntoViewRequester() }
+
+    // Freeze the thread's content while it is collapsing. The parent clears `threadReplies` as soon
+    // as the thread is closed, and the exit animation keeps composing for another ~210ms — without
+    // this snapshot the shrink played back the *empty* state, so a perfectly loaded thread flashed
+    // "回复未缓存，联网后可加载" on its way out. Updating only while expanded means the last real
+    // content is what the collapse animates.
+    var shownReplies by remember(comment.rpid) { mutableStateOf(threadReplies) }
+    var shownLoading by remember(comment.rpid) { mutableStateOf(threadLoading) }
+    SideEffect {
+        if (threadExpanded) {
+            if (shownReplies !== threadReplies) shownReplies = threadReplies
+            if (shownLoading != threadLoading) shownLoading = threadLoading
+        }
+    }
+
+    // Opening a thread on a comment that sits near the bottom used to expand it below the fold,
+    // so the tap looked like it did nothing. The scroll now happens *after* the expand animation
+    // has finished: scrolling while the height is still growing fights the animation and is the
+    // main reason the old expand felt unsettled.
+    LaunchedEffect(threadExpanded) {
+        if (!threadExpanded) return@LaunchedEffect
+        delay(if (motion.animated) Motion.Expand.toLong() else 0L)
+        runCatching { bringIntoView.bringIntoView() }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .bringIntoViewRequester(bringIntoView)
+            .padding(vertical = 8.dp),
+    ) {
         if (!avatarFailed) {
             CommentAvatar(
                 url = comment.authorAvatar,
@@ -441,39 +516,149 @@ private fun CommentRow(
                 }
                 if (comment.count > 0) {
                     Text(
-                        text = if (threadExpanded) {
-                            "  ·  收起回复"
-                        } else {
-                            "  ·  ${comment.threadEntryText.ifBlank { "共${comment.count}条回复" }}"
-                        },
-                        color = MaterialTheme.colorScheme.primary,
+                        text = "  ·  ",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 10.sp,
-                        modifier = Modifier.clickable(onClick = onOpenThread),
+                    )
+                    // The same control both opens and closes the thread. Keeping the close action
+                    // in the place the user tapped is what they expect; the bar at the bottom of a
+                    // long thread is an extra convenience, not a replacement.
+                    ThreadToggle(
+                        count = comment.count,
+                        entryText = comment.threadEntryText,
+                        expanded = threadExpanded,
+                        onClick = onOpenThread,
                     )
                 }
             }
 
-            if (threadExpanded) {
-                // Cached replies render immediately; the network refresh (or its failure, which can
-                // take half a minute offline) must not hide what is already on disk.
-                threadReplies.forEach { reply ->
-                    ThreadReplyRow(reply)
+            AnimatedVisibility(
+                visible = threadExpanded,
+                enter = expandVertically(
+                    animationSpec = motion.tweenSpec(Motion.Expand, easing = Motion.Decelerate),
+                    expandFrom = Alignment.Top,
+                ) + fadeIn(motion.tweenSpec(Motion.Standard, delay = 60, easing = Motion.Eased)),
+                exit = shrinkVertically(
+                    animationSpec = motion.tweenSpec(Motion.Standard, easing = Motion.Accelerate),
+                    shrinkTowards = Alignment.Top,
+                ) + fadeOut(motion.tweenSpec(Motion.Quick, easing = Motion.Eased)),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    // Cached replies render immediately; the network refresh (or its failure, which
+                    // can take half a minute offline) must not hide what is already on disk.
+                    ThreadReplies(replies = shownReplies, loading = shownLoading)
+                    CollapseThreadBar(onClick = onOpenThread)
                 }
-                if (threadLoading && threadReplies.isEmpty()) {
+            }
+        }
+    }
+}
+
+/** "共 12 条回复 ›" / "收起回复 ⌃" — the tap target for opening and closing a thread. */
+@Composable
+private fun ThreadToggle(count: Int, entryText: String, expanded: Boolean, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .defaultMinSize(minHeight = 26.dp)
+            .clip(RoundedCornerShape(50))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = if (expanded) {
+                "收起回复"
+            } else {
+                entryText.ifBlank { "共${count}条回复" }
+            },
+            color = MaterialTheme.colorScheme.primary,
+            fontSize = 10.sp,
+        )
+        Text(
+            text = if (expanded) " ⌃" else " ›",
+            color = MaterialTheme.colorScheme.primary,
+            fontSize = 11.sp,
+        )
+    }
+}
+
+/** The explicit way back out of an expanded thread. */
+@Composable
+private fun CollapseThreadBar(onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "收起回复",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontSize = 10.sp,
+        )
+        Text(
+            text = " ⌃",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontSize = 11.sp,
+        )
+    }
+}
+
+/**
+ * The replies under a comment.
+ *
+ * A thin timeline on the left replaces the old per-row grey cards: the thread reads as one nested
+ * block instead of a stack of unrelated bubbles, and the dots make it obvious where each reply
+ * starts. No per-row entrance animation: the whole block already animates its height and fades in
+ * as one, and staggering the rows on top of that made a 20-reply thread look like it was still
+ * loading for half a second.
+ */
+@Composable
+private fun ThreadReplies(replies: List<Comment>, loading: Boolean) {
+    val accentLine = MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
+    Column(modifier = Modifier.padding(top = 2.dp)) {
+        if (replies.isEmpty()) {
+            Row(
+                modifier = Modifier.padding(top = 8.dp, start = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (loading) {
+                    BouncingDots(dotSize = 3.dp, spacing = 3.dp)
                     Text(
-                        text = "加载回复中…",
+                        text = "正在加载回复",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 10.sp,
-                        modifier = Modifier.padding(top = 6.dp),
+                        modifier = Modifier.padding(start = 8.dp),
                     )
-                } else if (!threadLoading && threadReplies.isEmpty()) {
-                    // Saying nothing here reads as a broken button: the thread simply was not
-                    // part of what the prefetcher managed to cache.
+                } else {
+                    // Saying nothing here reads as a broken button: the thread simply was not part
+                    // of what the prefetcher managed to cache.
                     Text(
                         text = "回复未缓存，联网后可加载",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 10.sp,
-                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
+            }
+        } else {
+            replies.forEach { reply ->
+                ThreadReplyRow(reply = reply, lineColor = accentLine)
+            }
+
+            if (loading) {
+                Row(
+                    modifier = Modifier.padding(top = 8.dp, start = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    BouncingDots(dotSize = 3.dp, spacing = 3.dp)
+                    Text(
+                        text = "加载更多回复",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 10.sp,
+                        modifier = Modifier.padding(start = 8.dp),
                     )
                 }
             }
@@ -482,17 +667,30 @@ private fun CommentRow(
 }
 
 @Composable
-private fun ThreadReplyRow(reply: Comment) {
+private fun ThreadReplyRow(reply: Comment, lineColor: Color) {
     var avatarFailed by remember(reply.rpid) { mutableStateOf(false) }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(top = 8.dp)
-            .background(
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.28f),
-                shape = RoundedCornerShape(6.dp),
-            )
-            .padding(8.dp),
+            // One segment of the thread timeline per reply: line + start dot, drawn behind the
+            // content so the rows line up without wrapping them in another Row/Box.
+            .drawBehind {
+                val x = 1.dp.toPx()
+                val stroke = 1.5.dp.toPx()
+                drawLine(
+                    color = lineColor,
+                    start = Offset(x, 0f),
+                    end = Offset(x, size.height),
+                    strokeWidth = stroke,
+                )
+                drawCircle(
+                    color = lineColor,
+                    radius = 2.5.dp.toPx(),
+                    center = Offset(x, 12.dp.toPx()),
+                )
+            }
+            .padding(start = 12.dp),
     ) {
         if (!avatarFailed) {
             CommentAvatar(

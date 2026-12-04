@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSource
@@ -206,14 +207,26 @@ object VodCache {
             .setUpstreamDataSourceFactory(upstreamFactory(client))
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
-    /** Builds the playable source, routing both tracks through the cache. */
-    fun buildMediaSource(info: PlayInfo, client: OkHttpClient, bvid: String, cid: Long): MediaSource? {
+    /**
+     * Builds the playable source, routing both tracks through the cache.
+     *
+     * [metadata] is attached to the items so the media notification (and the lock screen) can show
+     * the title/uploader instead of an empty "未知" row while playback continues in the background.
+     */
+    fun buildMediaSource(
+        info: PlayInfo,
+        client: OkHttpClient,
+        bvid: String,
+        cid: Long,
+        metadata: MediaMetadata? = null,
+    ): MediaSource? {
         val dataSource = playingDataSourceFactory(client)
         val video = pickVideo(info)
         if (video != null) {
             val videoItem = MediaItem.Builder()
                 .setUri(video.url)
                 .setCustomCacheKey(videoKey(bvid, cid, video.id))
+                .apply { if (metadata != null) setMediaMetadata(metadata) }
                 .build()
             val videoSource = ProgressiveMediaSource.Factory(dataSource).createMediaSource(videoItem)
             val audio = pickAudio(info)
@@ -221,6 +234,7 @@ object VodCache {
                 val audioItem = MediaItem.Builder()
                     .setUri(audio.url)
                     .setCustomCacheKey(audioKey(bvid, cid, audio.id))
+                    .apply { if (metadata != null) setMediaMetadata(metadata) }
                     .build()
                 val audioSource = ProgressiveMediaSource.Factory(dataSource).createMediaSource(audioItem)
                 MergingMediaSource(videoSource, audioSource)
@@ -233,12 +247,17 @@ object VodCache {
     }
 
     /** Builds a source purely from persisted metadata, for offline playback. */
-    fun buildMediaSourceFromMeta(meta: CachedMeta, client: OkHttpClient): MediaSource? {
+    fun buildMediaSourceFromMeta(
+        meta: CachedMeta,
+        client: OkHttpClient,
+        metadata: MediaMetadata? = null,
+    ): MediaSource? {
         if (meta.videoUrl.isBlank()) return null
         val dataSource = playingDataSourceFactory(client)
         val videoItem = MediaItem.Builder()
             .setUri(meta.videoUrl)
             .setCustomCacheKey(meta.videoKey)
+            .apply { if (metadata != null) setMediaMetadata(metadata) }
             .build()
         val videoSource = ProgressiveMediaSource.Factory(dataSource).createMediaSource(videoItem)
         val audioUrl = meta.audioUrl
@@ -247,6 +266,7 @@ object VodCache {
             val audioItem = MediaItem.Builder()
                 .setUri(audioUrl)
                 .setCustomCacheKey(audioKey)
+                .apply { if (metadata != null) setMediaMetadata(metadata) }
                 .build()
             val audioSource = ProgressiveMediaSource.Factory(dataSource).createMediaSource(audioItem)
             MergingMediaSource(videoSource, audioSource)

@@ -1,7 +1,15 @@
 package app.bilibilisave.ui.history
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,7 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -52,6 +60,12 @@ import app.bilibilisave.core.net.BiliApiException
 import app.bilibilisave.di.ServiceLocator
 import app.bilibilisave.media.cache.WatchHistory
 import app.bilibilisave.media.cache.WatchRecord
+import app.bilibilisave.ui.motion.BouncingDots
+import app.bilibilisave.ui.motion.LocalMotion
+import app.bilibilisave.ui.motion.Motion
+import app.bilibilisave.ui.motion.ShimmerBlock
+import app.bilibilisave.ui.motion.StaggeredEnter
+import app.bilibilisave.ui.motion.pressScale
 import coil3.compose.AsyncImage
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -132,6 +146,7 @@ fun HistoryScreen(onOpenVideo: (FeedItem) -> Unit = {}) {
     }
 
     val showEmpty = if (usingRemote) remoteItems.isEmpty() else localRecords.isEmpty()
+    val motion = LocalMotion.current
 
     Scaffold(
         topBar = {
@@ -159,9 +174,15 @@ fun HistoryScreen(onOpenVideo: (FeedItem) -> Unit = {}) {
                 .fillMaxSize()
                 .padding(top = innerPadding.calculateTopPadding()),
         ) {
-            notice?.let { text ->
+            AnimatedVisibility(
+                visible = notice != null,
+                enter = expandVertically(motion.tweenSpec(Motion.Standard)) +
+                    fadeIn(motion.tweenSpec(Motion.Standard)),
+                exit = shrinkVertically(motion.tweenSpec(Motion.Quick)) +
+                    fadeOut(motion.tweenSpec(Motion.Quick)),
+            ) {
                 Text(
-                    text = text,
+                    text = notice.orEmpty(),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontSize = 11.sp,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
@@ -169,13 +190,7 @@ fun HistoryScreen(onOpenVideo: (FeedItem) -> Unit = {}) {
             }
 
             when {
-                loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(24.dp),
-                        strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
+                loading -> HistorySkeleton(modifier = Modifier.fillMaxSize())
 
                 showEmpty -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
@@ -195,27 +210,29 @@ fun HistoryScreen(onOpenVideo: (FeedItem) -> Unit = {}) {
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    items(localRecords, key = { it.bvid }) { record ->
-                        HistoryRow(
-                            cover = record.cover,
-                            title = record.title ?: record.bvid,
-                            subtitle = record.upName.orEmpty(),
-                            fraction = record.fraction,
-                            progressText = buildString {
-                                if (record.progressMs > 0) {
-                                    append("看到 ${formatDuration(record.progressMs / 1000)}")
-                                    if (record.durationMs > 0) {
-                                        append(" / ${formatDuration(record.durationMs / 1000)}")
+                    itemsIndexed(localRecords, key = { _, record -> record.bvid }) { index, record ->
+                        StaggeredEnter(index = index, modifier = Modifier.animateItem()) {
+                            HistoryRow(
+                                cover = record.cover,
+                                title = record.title ?: record.bvid,
+                                subtitle = record.upName.orEmpty(),
+                                fraction = record.fraction,
+                                progressText = buildString {
+                                    if (record.progressMs > 0) {
+                                        append("看到 ${formatDuration(record.progressMs / 1000)}")
+                                        if (record.durationMs > 0) {
+                                            append(" / ${formatDuration(record.durationMs / 1000)}")
+                                        }
+                                        append(" · ")
                                     }
-                                    append(" · ")
-                                }
-                                append(formatWhen(record.watchedAt))
-                            },
-                            onClick = {
-                                onOpenVideo(record.toFeedItem())
-                                localRecords = WatchHistory.recent()
-                            },
-                        )
+                                    append(formatWhen(record.watchedAt))
+                                },
+                                onClick = {
+                                    onOpenVideo(record.toFeedItem())
+                                    localRecords = WatchHistory.recent()
+                                },
+                            )
+                        }
                     }
                 }
 
@@ -236,27 +253,32 @@ fun HistoryScreen(onOpenVideo: (FeedItem) -> Unit = {}) {
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    items(remoteItems, key = { it.videoKey.ifBlank { it.title } }) { item ->
-                        HistoryRow(
-                            cover = item.coverUrl,
-                            title = item.title,
-                            subtitle = item.authorName,
-                            fraction = item.fraction,
-                            progressText = buildString {
-                                when {
-                                    item.progress < 0 -> append("已看完")
-                                    item.progressSeconds > 0 ->
-                                        append("看到 ${formatDuration(item.progressSeconds)}")
-                                    else -> append("未开始")
-                                }
-                                if (item.duration > 0) {
-                                    append(" / ${formatDuration(item.duration)}")
-                                }
-                                append(" · ")
-                                append(formatWhen(item.viewAt * 1000))
-                            },
-                            onClick = { onOpenVideo(item.toFeedItem()) },
-                        )
+                    itemsIndexed(
+                        remoteItems,
+                        key = { _, item -> item.videoKey.ifBlank { item.title } },
+                    ) { index, item ->
+                        StaggeredEnter(index = index, modifier = Modifier.animateItem()) {
+                            HistoryRow(
+                                cover = item.coverUrl,
+                                title = item.title,
+                                subtitle = item.authorName,
+                                fraction = item.fraction,
+                                progressText = buildString {
+                                    when {
+                                        item.progress < 0 -> append("已看完")
+                                        item.progressSeconds > 0 ->
+                                            append("看到 ${formatDuration(item.progressSeconds)}")
+                                        else -> append("未开始")
+                                    }
+                                    if (item.duration > 0) {
+                                        append(" / ${formatDuration(item.duration)}")
+                                    }
+                                    append(" · ")
+                                    append(formatWhen(item.viewAt * 1000))
+                                },
+                                onClick = { onOpenVideo(item.toFeedItem()) },
+                            )
+                        }
                     }
 
                     if (loadingMore) {
@@ -267,11 +289,7 @@ fun HistoryScreen(onOpenVideo: (FeedItem) -> Unit = {}) {
                                     .padding(12.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
+                                BouncingDots()
                             }
                         }
                     }
@@ -308,7 +326,22 @@ private fun HistoryRow(
     progressText: String,
     onClick: () -> Unit,
 ) {
-    Row(modifier = Modifier.clickable(onClick = onClick)) {
+    val interaction = remember { MutableInteractionSource() }
+    val motion = LocalMotion.current
+    val animatedFraction by animateFloatAsState(
+        targetValue = fraction,
+        animationSpec = motion.tweenSpec(420, easing = Motion.Eased),
+        label = "historyProgress",
+    )
+    Row(
+        modifier = Modifier
+            .pressScale(interaction)
+            .clickable(
+                interactionSource = interaction,
+                indication = LocalIndication.current,
+                onClick = onClick,
+            ),
+    ) {
         Box(
             modifier = Modifier
                 .size(width = 132.dp, height = 76.dp)
@@ -323,7 +356,7 @@ private fun HistoryRow(
             )
             if (fraction > 0f) {
                 LinearProgressIndicator(
-                    progress = { fraction },
+                    progress = { animatedFraction },
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
@@ -380,6 +413,30 @@ private fun HistoryItem.toFeedItem(): FeedItem = FeedItem(
 )
 
 private val timeFormat = SimpleDateFormat("MM-dd HH:mm", Locale.CHINA)
+
+/** Same shape as a real history row, so the list does not jump when the data lands. */
+@Composable
+private fun HistorySkeleton(modifier: Modifier = Modifier) {
+    Column(
+        modifier = modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        repeat(6) {
+            Row {
+                ShimmerBlock(Modifier.size(width = 132.dp, height = 76.dp))
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = 10.dp),
+                ) {
+                    ShimmerBlock(Modifier.fillMaxWidth().height(13.dp))
+                    ShimmerBlock(Modifier.fillMaxWidth(0.7f).padding(top = 8.dp).height(13.dp))
+                    ShimmerBlock(Modifier.fillMaxWidth(0.45f).padding(top = 8.dp).height(10.dp))
+                }
+            }
+        }
+    }
+}
 
 private fun formatWhen(watchedAt: Long): String {
     if (watchedAt <= 0) return ""

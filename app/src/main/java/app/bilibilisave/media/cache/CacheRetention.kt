@@ -40,11 +40,17 @@ object CacheRetention {
     /** Safety valve: the feed can be refreshed forever, the cache list should not. */
     private const val MAX_ENTRIES = 60
 
-    /** Start reclaiming when usage crosses this fraction of the quota… */
-    private const val PRESSURE_RATIO = 0.9
+    /**
+     * Start reclaiming when usage crosses this fraction of the quota…
+     *
+     * This is only a floor: the real line is the higher of this and the prefetcher's own target
+     * ([PrefetchBudget], `quota - one video`). A fixed line below that target makes every sweep
+     * delete what the very next worker run downloads again.
+     */
+    private const val PRESSURE_RATIO = 0.95
 
     /** …and stop once it is back under this one. */
-    private const val TARGET_RATIO = 0.85
+    private const val TARGET_RATIO = 0.9
 
     /** A video played this recently is off-limits for automatic eviction. */
     private const val PLAYED_GRACE_MS = 24L * 60 * 60 * 1000
@@ -153,9 +159,16 @@ object CacheRetention {
         }
 
         // 3. Quota pressure: free up to the target, preferring the least valuable entries.
-        if (VodCache.sizeBytes() > (quota * PRESSURE_RATIO).toLong()) {
+        //
+        // The line is the higher of 95% and the prefetcher's target (`quota - one video`). With a
+        // plain 95% line and small average videos the filler would fill *above* it, so every worker
+        // run would first delete a few entries and then download them right back.
+        val budget = PrefetchBudget.snapshot(context)
+        val pressureBytes = maxOf(budget.targetBytes, (quota * PRESSURE_RATIO).toLong())
+        if (VodCache.sizeBytes() > pressureBytes) {
+            val floor = (quota * TARGET_RATIO).toLong()
             for ((meta, value) in candidates) {
-                if (VodCache.sizeBytes() <= (quota * TARGET_RATIO).toLong()) break
+                if (VodCache.sizeBytes() <= floor) break
                 if (value >= 3 || meta.bvid in gone) continue
                 drop(meta)
             }

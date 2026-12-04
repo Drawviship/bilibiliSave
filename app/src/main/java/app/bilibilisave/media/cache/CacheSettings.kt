@@ -76,6 +76,31 @@ class CacheSettings private constructor(private val prefs: SharedPreferences) {
         get() = prefs.getBoolean(KEY_UP_AVATAR, true)
         set(value) = prefs.edit().putBoolean(KEY_UP_AVATAR, value).apply()
 
+    /**
+     * Whether the UI animates at all.
+     *
+     * Kept next to the cache policy because this is the only settings store the app has. Android's
+     * animator duration scale is honoured separately (see `MotionProvider`): switching this off
+     * makes every screen snap, which is also what "remove animations" should do.
+     *
+     * Exposed as a flow as well: the settings screen writes it and the app root reads it, and the
+     * two are far apart in the tree. Without an observable the switch would only take effect after
+     * the activity was recreated.
+     */
+    var uiMotion: Boolean
+        get() = _uiMotion.value
+        set(value) {
+            prefs.edit().putBoolean(KEY_UI_MOTION, value).apply()
+            _uiMotion.value = value
+        }
+
+    private val _uiMotion = kotlinx.coroutines.flow.MutableStateFlow(true)
+    val uiMotionFlow: kotlinx.coroutines.flow.StateFlow<Boolean> = _uiMotion
+
+    init {
+        _uiMotion.value = prefs.getBoolean(KEY_UI_MOTION, true)
+    }
+
     val commentCacheBytes: Long get() = commentCacheMb.toLong() * 1024 * 1024
 
     val quotaBytes: Long get() = quotaGb.toLong() * 1024 * 1024 * 1024
@@ -92,6 +117,7 @@ class CacheSettings private constructor(private val prefs: SharedPreferences) {
         private const val KEY_COMMENT_MB = "comment_cache_mb"
         private const val KEY_UP_AVATAR = "cache_up_avatar"
         private const val KEY_DOWNLOAD_THREADS = "download_threads"
+        private const val KEY_UI_MOTION = "ui_motion"
 
         const val DEFAULT_COUNT = 8
         const val DEFAULT_MAX_DURATION = 20

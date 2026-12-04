@@ -1,5 +1,6 @@
 package app.bilibilisave.ui.player
 
+import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -11,9 +12,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -48,6 +52,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.bilibilisave.core.model.VideoPage
+import app.bilibilisave.ui.motion.LocalMotion
+import app.bilibilisave.ui.motion.Motion
 
 /** Playback speeds offered in the player. */
 val SPEED_OPTIONS = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
@@ -64,11 +71,16 @@ fun formatPlayTime(ms: Long): String {
 
 /**
  * Top overlay: back button plus the title, on a gradient so it stays readable over bright video.
+ *
+ * When the upload has several parts, [pageLabel] ("P2/5") is shown next to the title and
+ * [onOpenPages] opens the picker.
  */
 @Composable
 fun PlayerTopBar(
     title: String,
     onBack: () -> Unit,
+    pageLabel: String? = null,
+    onOpenPages: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     Row(
@@ -99,7 +111,93 @@ fun PlayerTopBar(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
+        if (pageLabel != null && onOpenPages != null) {
+            Box(
+                modifier = Modifier
+                    .padding(end = 6.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Color.White.copy(alpha = 0.18f))
+                    .clickable(onClick = onOpenPages)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            ) {
+                Text(pageLabel, color = Color.White, fontSize = 11.sp, maxLines = 1)
+            }
+        }
     }
+}
+
+/**
+ * Multi-part picker: the parts of a multi-P upload, with the one that is playing highlighted.
+ *
+ * A dialog rather than an inline strip because a 30-part tutorial would otherwise push the video
+ * off the screen.
+ */
+@Composable
+fun PagePickerDialog(
+    pages: List<VideoPage>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("共 ${pages.size} P") },
+        text = {
+            LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
+                itemsIndexed(pages, key = { index, page -> "${page.cid}_$index" }) { index, page ->
+                    val selected = index == selectedIndex
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(
+                                if (selected) {
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                } else {
+                                    Color.Transparent
+                                },
+                            )
+                            .clickable { onSelect(index) }
+                            .padding(horizontal = 10.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "P${page.page.coerceAtLeast(index + 1)}",
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.width(40.dp),
+                        )
+                        Text(
+                            text = page.part.ifBlank { "第 ${index + 1} P" },
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            fontSize = 13.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = formatPlayTime(page.duration * 1000),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(start = 8.dp),
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("关闭") }
+        },
+    )
 }
 
 /**
@@ -447,6 +545,7 @@ private fun ChoiceDialog(
  */
 @Composable
 fun PlayerLoadingOverlay(text: String, modifier: Modifier = Modifier) {
+    val motion = LocalMotion.current
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
@@ -460,7 +559,15 @@ fun PlayerLoadingOverlay(text: String, modifier: Modifier = Modifier) {
             color = ACCENT,
         )
         Spacer(Modifier.height(8.dp))
-        Text(text = text, color = Color.White.copy(alpha = 0.9f), fontSize = 11.sp)
+        // "解析播放地址" → "缓冲中" is a state change, not a new message arriving; cross-fading it
+        // avoids the label blinking between the two on a slow network.
+        Crossfade(
+            targetState = text,
+            animationSpec = motion.tweenSpec(Motion.Standard, easing = Motion.Eased),
+            label = "loadingLabel",
+        ) { label ->
+            Text(text = label, color = Color.White.copy(alpha = 0.9f), fontSize = 11.sp)
+        }
     }
 }
 

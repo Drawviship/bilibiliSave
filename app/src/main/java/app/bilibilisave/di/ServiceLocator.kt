@@ -105,6 +105,18 @@ object ServiceLocator {
     }
 
     /**
+     * Nudges the background filler without touching the feed.
+     *
+     * Returning to the 推荐 tab no longer reloads the feed (that used to be the only moment the
+     * worker got scheduled), so the page calls this on entry: it tops the download queue up from
+     * the remaining disk budget while leaving the list and its scroll position alone.
+     */
+    fun ensureCacheFiller() {
+        if (!initialized) return
+        PrefetchScheduler.ensureScheduled(appContext)
+    }
+
+    /**
      * Makes sure the background filler is running. Called from Application.onCreate so caching
      * resumes on app start even when the queue is empty and the user has not refreshed yet.
      *

@@ -1,5 +1,10 @@
 package app.bilibilisave.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
@@ -19,6 +24,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.bilibilisave.media.cache.DownloadMeter
+import app.bilibilisave.ui.motion.LocalMotion
+import app.bilibilisave.ui.motion.Motion
 import kotlinx.coroutines.delay
 
 /** One sample of the prefetcher's throughput, polled while a screen is visible. */
@@ -69,18 +76,29 @@ fun rememberDownloadSpeed(): DownloadSpeed {
 @Composable
 fun DownloadSpeedBadge(modifier: Modifier = Modifier) {
     val speed = rememberDownloadSpeed()
-    if (!speed.active) return
-    Row(
-        modifier = modifier
-            .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(50))
-            .padding(horizontal = 8.dp, vertical = 3.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    val motion = LocalMotion.current
+    // Animate in/out instead of adding and removing the pill: a badge that pops into the app bar
+    // shifts the title next to it. Growing it from 80% makes the header reflow smoothly.
+    AnimatedVisibility(
+        visible = speed.active,
+        enter = fadeIn(motion.tweenSpec(Motion.Quick)) +
+            scaleIn(motion.tweenSpec(Motion.Standard, easing = Motion.Decelerate), initialScale = 0.8f),
+        exit = fadeOut(motion.tweenSpec(Motion.Standard)) +
+            scaleOut(motion.tweenSpec(Motion.Quick, easing = Motion.Accelerate), targetScale = 0.86f),
+        modifier = modifier,
     ) {
-        Text(
-            text = "↓ ${speed.text}",
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Medium,
-        )
+        Row(
+            modifier = Modifier
+                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(50))
+                .padding(horizontal = 8.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "↓ ${speed.text}",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
     }
 }

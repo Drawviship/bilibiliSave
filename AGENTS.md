@@ -4,8 +4,9 @@
 
 ## 项目是什么
 
-Android 单端 B 站第三方客户端，核心特色是**推荐流驱动的自动预缓存**：推荐流一刷新，后台就把队首若干条
-视频（DASH 视频流 + 音频流 + 弹幕 + 简介 + 首页评论 + UP 头像 + 楼中楼）整条落盘，点开秒开、断网可看。
+Android 单端 B 站第三方客户端，核心特色是**推荐流驱动的自动预缓存**：下载队列变少时，后台按剩余
+存储预算把新的推荐视频（DASH 视频流 + 音频流 + 弹幕 + 简介 + 首页评论 + UP 头像 + 楼中楼）整条落盘，
+点开秒开、断网可看。
 
 ## 硬约束
 
@@ -41,6 +42,7 @@ core/net/     BiliConstants、BiliCrypto（WBI/appkey 签名）、WbiSigner、Bi
 data/         BiliApi（所有 REST 调用）、AccountStore
 media/cache/  VodCache（SimpleCache 单例）、Prefetch*、DanmakuStore、CommentStore、
               AvatarStore、WatchHistory、PlaybackGuard、CacheSettings
+playback/     PlaybackSession（进程级 ExoPlayer）、PlaybackService（MediaSessionService + 通知）
 di/           ServiceLocator（手工单例，没有 Koin）
 ui/           feed / player / cache / download / history / login / space / settings
 ```
@@ -84,6 +86,10 @@ ui/           feed / player / cache / download / history / login / space / setti
 11. **首页不喂缓存队列**：`ServiceLocator.observeFeedPage()` 只刷新保留时钟并确保 Worker 在跑，
     不往队列里塞视频；缓存的**内容**永远由 `PrefetchWorker.refill()` 从 `feedSource` 的第 3 页
     起自己翻（`REFILL_START_PAGE = 3`，包到 20 页），所以缓存里不会出现首页那几屏。
+    **补货由下载队列低水位驱动**（队列 ≤ 2 条时才补，一次最多 4 条），数量取
+    `min(设置条数, PrefetchBudget 剩余容量, 本轮还能处理的条数)`；剩余配额（`quota − 一条平均视频 − 已用`）
+    除以已缓存视频的平均大小，装不下一条就停。不要再回到"刷新时排队"或"队列空了就塞满一页"。
+    回到推荐页也不刷新列表（只 `ensureCacheFiller()` 让 Worker 活着），否则列表和滚动位置会被重置。
 12. **下载是多线程分段 + 双轨并行**：`media/cache/TrackDownloader` 先 `probe`（`Range: bytes=0-0`
     看是否 206 与 `Content-Range` 总长），支持 Range 时把视频轨按 4MB 切成互不重叠的段，
     每段一个 `CacheDataSource` + `DataSpec(position, length)` 并发读（`Semaphore` 限流，
@@ -170,6 +176,10 @@ B 站开始掐。表现：约 10% 的视频只有简介没有评论。
   界面表现就是缓存页一列"等待下载"永远不动、下载速度也不出现。
   现在 `PrefetchWorker` 只在 `pending > 0` 时 `retry()`，App 启动用
   `PrefetchScheduler.ensureScheduled(force = true)`（`REPLACE`）把卡住的退避顶掉一次。
+- **队列不能比一轮处理量还长**。Worker 一轮最多 8 条（墙钟 8 分钟），补货只在队列降到 2 条时
+  发生、一次最多 4 条，且不超过"本轮还能处理的数量"；否则每轮结束都 `pending > 0` → `retry()`，
+  退避又会涨回 15 分钟。能不能补由 `PrefetchBudget` 决定：`quota − 一条平均视频 − 已用` 除以已缓存视频的
+  **平均大小**，装不下一条就停，作业保留到用户腾出空间。调度器也用同一个判断，不要再写死百分比。
 - 播放时必须让路：`PlaybackGuard` 置位，Worker 在任务边界 `retry()` 退出。
   预取和播放抢同一条带宽 + 同一个 SimpleCache，不让路就是"前台一直缓冲中"。
 - 后台补弹幕/评论必须在**下载循环之后**跑，并带 `deadlineMillis`；放在前面会让一个 20 分钟
@@ -181,10 +191,22 @@ B 站开始掐。表现：约 10% 的视频只有简介没有评论。
 要在 PlayerScreen 里用 `resolvedCid` 懒解析（`view` 接口的 `pages[0].cid`）。
 同理 `CachedMeta.aid` 要持久化，否则离线时评论 tab 拿不到 aid。
 
+### 10. 后台播放 / 分P
+
+- ExoPlayer 是**进程级单例**（`playback/PlaybackSession`）。播放页只 `stop()`，**永远不要 `release()`**
+  ——`PlaybackService` 的 `MediaSession` 包的是同一个实例，通知栏和屏幕控制的是同一条流。
+- Service 用 `startService` 启动，不要 `startForegroundService`：`MediaSessionService` 在播放开始时
+  自己转前台；`startForegroundService` 若撞上"还没开始播"的空闲 player，会触发 5 秒前台超时崩溃。
+  播放开始时由 `Player.Listener.onIsPlayingChanged(true)` 启动，`onPlaybackStateChanged(IDLE)` 时
+  `stopSelf()`，否则通知会在播放结束后赖着不走。
+- `CachedMetaStore` 每条视频只有**一行**。分P 切换必须 `get(videoKey)?.takeIf { it.cid == cid }`，
+  否则会拿另一个分P 的缓存字节去播（k 歌/教程类多P 视频必现）。
+- 后台播放元数据（通知标题/UP/封面）通过 `VodCache.buildMediaSource(..., metadata = ...)` 传进
+  `MediaItem`；不传的话通知是一行空白。
+
 ## 未完成的方向
 
 - 评论**发送**（需要 csrf + WBI + 可能的验证码）
 - 搜索 / 动态 / 收藏
-- 画中画、后台播放（`MediaSessionService`）、投屏
+- 画中画、投屏、连播（自动下一P）
 - 竖屏 Story 流
-- 分P 切换（目前只用 `pages[0]`）

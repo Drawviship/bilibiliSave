@@ -26,11 +26,13 @@ object PrefetchScheduler {
     private const val TAG = "PrefetchScheduler"
     const val WORK_NAME = "bilibiliSave-prefetch"
 
-    /** Stop background filling at this fraction of the quota. */
-    private const val FILL_RATIO = 0.9
-
     /**
      * Starts background filling if it is not already scheduled.
+     *
+     * Whether there is still room is decided by [PrefetchBudget], not by a fixed 90% watermark:
+     * the old check refused to schedule anything once the cache crossed 90% of the quota, so a
+     * queue that was already waiting — user-cancelled retries, a raised quota, a smaller video —
+     * stayed in "等待下载" forever even though a few hundred MB were still free.
      *
      * @param force replace a work request that is currently waiting out a backoff. WorkManager
      *   keeps the delay of the *existing* request, so after one run has been retried a few times
@@ -42,7 +44,11 @@ object PrefetchScheduler {
         if (!VodCache.isInitialized()) return
         val settings = CacheSettings.get(context)
         if (!settings.autoPrefetch) return
-        if (VodCache.sizeBytes() >= settings.quotaBytes * FILL_RATIO) return
+        val budget = PrefetchBudget.snapshot(context)
+        if (!budget.hasRoom) {
+            if (force) Log.i(TAG, "skip: no room (${PrefetchBudget.describe(context)})")
+            return
+        }
         enqueue(context, settings.wifiOnly, force)
     }
 

@@ -55,21 +55,27 @@ class FeedViewModel : ViewModel() {
 
     init {
         refresh()
-        // Both directions are handled here:
-        //  - online -> offline: swap the live feed for the cached list immediately, instead of
-        //    leaving a dead list of expired cover images on screen
-        //  - offline -> online: reload, so the cached list is not a dead end
+        // Connectivity is no longer a refresh trigger:
+        //  - going offline only swaps in the cached list when there is nothing on screen; a list
+        //    the user is already browsing is kept as-is (replacing it reset the grid to the top
+        //    when coming back from the player on the offline feed)
+        //  - coming back online just clears the banner. Reloading here replaced the cached list
+        //    with a fresh page — the other half of "offline feed returns to the top".
+        // The user pulls to refresh when they actually want new recommendations.
         viewModelScope.launch {
             // Debounce: connectivity can oscillate for a few seconds while a VPN renegotiates,
             // and every flip otherwise costs a full feed reload (visible as a flashing list).
             NetworkMonitor.online.debounce(ONLINE_DEBOUNCE_MS).collect { online ->
                 if (!online) {
-                    switchToOffline()
+                    if (_state.value.items.isEmpty()) switchToOffline()
                 } else if (_state.value.offlineMode) {
-                    // Only recover when we were actually in offline mode. Keying this off
-                    // `error != null` was self-triggering: switching to offline sets `error`,
-                    // so every online blip re-ran a refresh.
-                    refresh()
+                    if (_state.value.items.isEmpty()) {
+                        _state.update { it.copy(offlineMode = false) }
+                        refresh()
+                    } else {
+                        // Keep the cached list on screen; only the "离线模式" notice goes away.
+                        _state.update { it.copy(offlineMode = false, error = null) }
+                    }
                 }
             }
         }
@@ -118,7 +124,10 @@ class FeedViewModel : ViewModel() {
         activeSource = current
         pcCursor = 1
         appCursor = 0
-        _state.update { it.copy(items = emptyList(), source = current, endReached = false) }
+        // Keep the old rows on screen while the new source loads: clearing them first showed a
+        // full-screen spinner (and dropped the grid to the top) for a reload the user just
+        // triggered from the settings page.
+        _state.update { it.copy(source = current, endReached = false) }
         refresh()
     }
 

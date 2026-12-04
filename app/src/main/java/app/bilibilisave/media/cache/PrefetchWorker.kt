@@ -17,9 +17,11 @@ import java.io.IOException
  * if work remains it returns `retry()` so the system re-schedules the remainder. Returning
  * `failure()` is avoided on purpose: a single dead video must not poison the whole queue.
  *
- * When the queue drains but the disk quota is not yet near full, the worker pulls another page
- * of the active feed itself. Without this the cache simply stops at whatever the user happened
- * to scroll past — which looks like "it stopped at 3.8 GB".
+ * The queue is topped up only when it runs low, and the top-up size is capped by the *remaining
+ * disk budget* ([PrefetchBudget]) and by how many items this run can still drain. The old policy
+ * refilled a full page whenever the queue was empty and the cache was below 90% — so a refresh
+ * could queue far more videos than the remaining space could hold, and a queue longer than one
+ * run made the worker `retry()` every time (WorkManager backs off 30s → 60s → … → 15min).
  */
 class PrefetchWorker(
     appContext: Context,
@@ -31,6 +33,7 @@ class PrefetchWorker(
         PrefetchQueue.init(applicationContext)
 
         val startedAt = System.currentTimeMillis()
+        val settings = ServiceLocator.settings
         var processed = 0
         var refills = 0
 
@@ -43,11 +46,12 @@ class PrefetchWorker(
         Log.i(
             TAG,
             "start queue=${PrefetchQueue.pendingCount(applicationContext)} " +
-                "bytes=${VodCache.sizeBytes()} quota=${ServiceLocator.settings.quotaBytes}",
+                "bytes=${VodCache.sizeBytes()} quota=${settings.quotaBytes} " +
+                PrefetchBudget.describe(applicationContext),
         )
 
         // Drop ghosts before refilling: metadata whose bytes the evictor removed would otherwise
-        // keep the cache "full" in the eyes of `needsMore` while nothing in those rows is playable.
+        // keep the cache "full" in the eyes of the budget while nothing in those rows is playable.
         runCatching { VodCache.reconcile() }
             .onSuccess { if (it.changed) Log.i(TAG, "reconciled cache: $it") }
             .onFailure { Log.w(TAG, "reconcile failed", it) }
@@ -67,19 +71,39 @@ class PrefetchWorker(
                 Log.i(TAG, "foreground playback started, pausing prefetch after $processed items")
                 return Result.retry()
             }
-            val job = PrefetchQueue.next(applicationContext)
-            if (job == null) {
-                if (refills >= MAX_REFILLS || !needsMore(ServiceLocator.settings.quotaBytes)) break
-                if (!refill()) break
-                refills++
-                continue
+
+            // Re-read every iteration: each finished video moves bytes onto the disk, and the
+            // average entry size sharpens as the library grows. Once nothing fits, downloading
+            // more would only make the evictor delete an older video right after it completed.
+            val budget = PrefetchBudget.snapshot(applicationContext)
+            if (!budget.hasRoom) {
+                Log.i(
+                    TAG,
+                    "stop: no room left (${PrefetchBudget.describe(applicationContext)})",
+                )
+                break
             }
+
+            // Top up only when the queue runs low, and never beyond what this run can still
+            // drain: a queue that outlives the run forces `retry()` and WorkManager's exponential
+            // backoff, which is how "等待下载" rows used to sit still for fifteen minutes.
+            val pendingNow = PrefetchQueue.pendingCount(applicationContext)
+            if (pendingNow <= QUEUE_LOW_WATER && refills < MAX_REFILLS) {
+                val room = MAX_PER_RUN - processed - pendingNow
+                if (room > 0) {
+                    refills++
+                    val limit = minOf(settings.prefetchCount, budget.capacity, room, REFILL_BATCH_MAX)
+                    if (limit > 0) refill(limit)
+                }
+            }
+
+            val job = PrefetchQueue.next(applicationContext) ?: break
             val ok = PrefetchEngine.prefetchOne(
                 job,
                 ServiceLocator.api,
                 ServiceLocator.mediaClient,
                 // Read per job: changing the setting applies to the next video, no restart.
-                threads = ServiceLocator.settings.downloadThreads,
+                threads = settings.downloadThreads,
             )
             if (!ok) {
                 // Re-queue instead of dropping: `next()` already removed the job, and a transient
@@ -114,27 +138,28 @@ class PrefetchWorker(
         }
 
         val remaining = PrefetchQueue.pendingCount(applicationContext)
+        val budget = PrefetchBudget.snapshot(applicationContext)
         Log.i(
             TAG,
             "done processed=$processed pending=$remaining " +
-                "elapsed=${System.currentTimeMillis() - startedAt}ms",
+                "elapsed=${System.currentTimeMillis() - startedAt}ms " +
+                PrefetchBudget.describe(applicationContext),
         )
-        // Retry only when real work is left. Returning `retry()` merely because the disk is below
-        // its target quota makes WorkManager back off exponentially (30s → 60s → … → 15min), and
-        // while the unique work waits, `KEEP` turns every new enqueue into a no-op — which is
-        // exactly how a list of "等待下载" rows can sit forever. Filling continues on the next app
-        // start or feed visit via `PrefetchScheduler.ensureScheduled`.
-        return if (remaining > 0) Result.retry() else Result.success()
+        // Retry only when real work is left *and* it can still fit. Returning `retry()` merely
+        // because the disk is below its target quota makes WorkManager back off exponentially
+        // (30s → 60s → … → 15min), and while the unique work waits, `KEEP` turns every new
+        // enqueue into a no-op — which is exactly how a list of "等待下载" rows can sit forever.
+        // A queue that no longer fits stays put until the user frees space; filling resumes on the
+        // next app start or feed visit via `PrefetchScheduler.ensureScheduled`.
+        return if (remaining > 0 && budget.hasRoom) Result.retry() else Result.success()
     }
 
-    /** True while the cache is below [REFILL_RATIO] of the quota. */
-    private fun needsMore(quotaBytes: Long): Boolean {
-        if (!VodCache.isInitialized()) return false
-        return VodCache.sizeBytes() < quotaBytes * REFILL_RATIO
-    }
-
-    /** Pulls one more page of the active feed and queues it. False when nothing new was added. */
-    private suspend fun refill(): Boolean {
+    /**
+     * Pulls one more page of the active feed and queues at most [limit] of its videos.
+     *
+     * False when nothing was added (feed unreachable, exhausted, or everything filtered out).
+     */
+    private suspend fun refill(limit: Int): Boolean {
         val settings = ServiceLocator.settings
         val source = settings.feedSource
         val prefs = applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -188,12 +213,12 @@ class PrefetchWorker(
         PrefetchQueue.submit(
             context = applicationContext,
             items = page,
-            limit = settings.prefetchCount,
+            limit = limit,
             maxDurationSeconds = settings.maxDurationMinutes * 60L,
             source = source.storageValue,
         )
         val queued = PrefetchQueue.pendingCount(applicationContext)
-        Log.i(TAG, "refill cursor=$cursor page=${page.size} queued=$queued")
+        Log.i(TAG, "refill cursor=$cursor page=${page.size} limit=$limit queued=$queued")
         return queued > 0
     }
 
@@ -203,18 +228,36 @@ class PrefetchWorker(
         const val KEY_PENDING = "pending"
         private const val PREFS = "bili_prefetch_refill"
 
-        /** Keeps a single run comfortably below WorkManager's execution window. */
-        private const val MAX_PER_RUN = 4
+        /**
+         * Safety cap on videos per run; the wall clock is the real limit.
+         *
+         * Kept above [REFILL_BATCH_MAX] so a queue topped up mid-run can still be drained by the
+         * same run instead of forcing a `retry()` with its exponential backoff.
+         */
+        private const val MAX_PER_RUN = 8
         private const val MAX_RUN_MILLIS = 8 * 60 * 1000L
 
         /** How many feed pages one worker run may pull on its own. */
         private const val MAX_REFILLS = 3
 
+        /**
+         * Refill when the queue drops to this many jobs.
+         *
+         * A low watermark (rather than "only when empty") keeps the downloader busy without
+         * letting the queue turn into a wall of "等待下载" rows.
+         */
+        private const val QUEUE_LOW_WATER = 2
+
+        /**
+         * Most jobs a single refill may add.
+         *
+         * Small batches are the point: the queue is supposed to stay drainable within one run.
+         * `prefetchCount` from the settings still caps it, as does the remaining disk budget.
+         */
+        private const val REFILL_BATCH_MAX = 4
+
         /** Wall clock kept aside for the danmaku/comment backfill at the end of a run. */
         private const val BACKFILL_RESERVE_MILLIS = 60 * 1000L
-
-        /** Treat 90% of the quota as "full enough, stop background filling". */
-        private const val REFILL_RATIO = 0.9
 
         /**
          * First feed page the worker pulls on its own.

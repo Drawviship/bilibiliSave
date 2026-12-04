@@ -1,5 +1,11 @@
 package app.bilibilisave.ui.cache
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -12,7 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -57,6 +63,9 @@ import app.bilibilisave.media.cache.VodCache
 import app.bilibilisave.media.cache.WatchHistory
 import app.bilibilisave.ui.formatBytes
 import app.bilibilisave.ui.formatDate
+import app.bilibilisave.ui.motion.LocalMotion
+import app.bilibilisave.ui.motion.Motion
+import app.bilibilisave.ui.motion.StaggeredEnter
 import app.bilibilisave.ui.rememberDownloadSpeed
 import kotlinx.coroutines.delay
 
@@ -159,6 +168,20 @@ fun CacheManagerScreen(
     }
     val quotaBytes = ServiceLocator.settings.quotaBytes
     val downloadSpeed = rememberDownloadSpeed()
+    val motion = LocalMotion.current
+
+    // The poll only reports whole percentages every 2s; animating between them turns a stepping
+    // bar into a bar that fills while the download runs.
+    val usedFraction = if (quotaBytes > 0) {
+        (totalBytes.toFloat() / quotaBytes).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val animatedUsedFraction by animateFloatAsState(
+        targetValue = usedFraction,
+        animationSpec = motion.tweenSpec(450, easing = Motion.Eased),
+        label = "cacheUsedFraction",
+    )
 
     val base = if (showWatched) watched else pending
     // Sizes are resolved once per data change instead of inside the comparator: sorting 100 items
@@ -217,9 +240,8 @@ fun CacheManagerScreen(
                         fontSize = 13.sp,
                     )
                 }
-                val fraction = if (quotaBytes > 0) (totalBytes.toFloat() / quotaBytes).coerceIn(0f, 1f) else 0f
                 LinearProgressIndicator(
-                    progress = { fraction },
+                    progress = { animatedUsedFraction },
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 8.dp)
@@ -241,7 +263,17 @@ fun CacheManagerScreen(
                 // One-line entry to the download queue. The cache page deliberately stopped
                 // listing videos that are still downloading — mixing "waiting" rows into a page of
                 // playable copies made it claim things that could not be opened offline.
-                if (queued > 0 || downloadSpeed.active) {
+                AnimatedVisibility(
+                    visible = queued > 0 || downloadSpeed.active,
+                    enter = expandVertically(
+                        animationSpec = motion.tweenSpec(Motion.Expand, easing = Motion.Decelerate),
+                        expandFrom = Alignment.Top,
+                    ) + fadeIn(motion.tweenSpec(Motion.Standard)),
+                    exit = shrinkVertically(
+                        animationSpec = motion.tweenSpec(Motion.Standard, easing = Motion.Accelerate),
+                        shrinkTowards = Alignment.Top,
+                    ) + fadeOut(motion.tweenSpec(Motion.Quick)),
+                ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -310,7 +342,7 @@ fun CacheManagerScreen(
                         text = if (showWatched) {
                             "还没有看完的缓存。看到 90% 以上的视频会出现在这里。"
                         } else {
-                            "暂无待看缓存。回到推荐页刷新，会预缓存你还没看过的前几条。"
+                            "暂无待看缓存。下载队列变少时，后台会按剩余空间自动补充。"
                         },
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 13.sp,
@@ -323,21 +355,35 @@ fun CacheManagerScreen(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    items(sorted, key = { it.bvid }) { meta ->
-                        CachedRow(
-                            meta = meta,
-                            watched = showWatched,
-                            extras = extras[meta.bvid],
-                            onClick = { onOpenVideo(meta) },
-                            onDelete = {
-                                // Deleting a track removes files and index rows; on a slow device
-                                // that is visible as a frozen tap on the main thread.
-                                scope.launch {
-                                    withContext(Dispatchers.IO) { VodCache.removeCached(meta) }
-                                    reload()
-                                }
-                            },
-                        )
+                    itemsIndexed(sorted, key = { _, meta -> meta.bvid }) { index, meta ->
+                        StaggeredEnter(
+                            index = index,
+                            // Deleting a row (or switching 待看/已看完) reflows the list instead of
+                            // teleporting the remaining rows; the entrance is faded in by
+                            // StaggeredEnter, so placement + fade-out is all this needs.
+                            modifier = Modifier.animateItem(
+                                fadeInSpec = null,
+                                fadeOutSpec = androidx.compose.animation.core.tween(160),
+                                placementSpec = androidx.compose.animation.core.spring(
+                                    stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow,
+                                ),
+                            ),
+                        ) {
+                            CachedRow(
+                                meta = meta,
+                                watched = showWatched,
+                                extras = extras[meta.bvid],
+                                onClick = { onOpenVideo(meta) },
+                                onDelete = {
+                                    // Deleting a track removes files and index rows; on a slow device
+                                    // that is visible as a frozen tap on the main thread.
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) { VodCache.removeCached(meta) }
+                                        reload()
+                                    }
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -357,7 +403,15 @@ fun CacheManagerScreen(
             // Reclaims data the cache page cannot reach: entries whose bytes the evictor removed,
             // and keys no cache entry points at. Downloads in flight are protected, so they are
             // not counted here — the hint only appears when there is something to free.
-            if (reclaimable > 8L * 1024 * 1024) {
+            AnimatedVisibility(
+                visible = reclaimable > 8L * 1024 * 1024,
+                enter = expandVertically(
+                    animationSpec = motion.tweenSpec(Motion.Expand, easing = Motion.Decelerate),
+                ) + fadeIn(motion.tweenSpec(Motion.Standard)),
+                exit = shrinkVertically(
+                    animationSpec = motion.tweenSpec(Motion.Standard, easing = Motion.Accelerate),
+                ) + fadeOut(motion.tweenSpec(Motion.Quick)),
+            ) {
                 TextButton(
                     onClick = {
                         scope.launch {

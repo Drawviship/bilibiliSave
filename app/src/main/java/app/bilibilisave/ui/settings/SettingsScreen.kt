@@ -1,5 +1,6 @@
 package app.bilibilisave.ui.settings
 
+import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -50,6 +51,8 @@ import app.bilibilisave.di.ServiceLocator
 import app.bilibilisave.media.cache.CacheSettings
 import app.bilibilisave.media.cache.DislikeStore
 import app.bilibilisave.ui.formatBytes
+import app.bilibilisave.ui.motion.LocalMotion
+import app.bilibilisave.ui.motion.Motion
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -70,7 +73,9 @@ fun SettingsScreen(onOpenLogin: () -> Unit = {}) {
     var commentMb by remember { mutableIntStateOf(settings.commentCacheMb) }
     var deleteAfterWatch by remember { mutableStateOf(settings.deleteAfterWatch) }
     var feedSource by remember { mutableStateOf(settings.feedSource) }
+    var uiMotion by remember { mutableStateOf(settings.uiMotion) }
     var refreshTick by remember { mutableIntStateOf(0) }
+    val motion = LocalMotion.current
     // Disk stats are read once per tick, off the main thread. They used to be computed inline
     // during composition: every recomposition (a switch, a chip, the account card) walked the
     // danmaku and comment directories with `length()` on each file.
@@ -126,16 +131,22 @@ fun SettingsScreen(onOpenLogin: () -> Unit = {}) {
                 },
             )
 
-            Text(
-                text = if (feedSource == FeedSource.PC) {
-                    "当前：PC 端 /x/web-interface/wbi/index/top/feed/rcmd（WBI 签名）"
-                } else {
-                    "当前：移动端 app.bilibili.com/x/v2/feed/index（appkey 签名，idx 游标）"
-                },
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontSize = 11.sp,
-                modifier = Modifier.padding(top = 4.dp),
-            )
+            Crossfade(
+                targetState = feedSource,
+                animationSpec = motion.tweenSpec(Motion.Standard, easing = Motion.Eased),
+                label = "feedSourceHint",
+            ) { source ->
+                Text(
+                    text = if (source == FeedSource.PC) {
+                        "当前：PC 端 /x/web-interface/wbi/index/top/feed/rcmd（WBI 签名）"
+                    } else {
+                        "当前：移动端 app.bilibili.com/x/v2/feed/index（appkey 签名，idx 游标）"
+                    },
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
@@ -143,7 +154,7 @@ fun SettingsScreen(onOpenLogin: () -> Unit = {}) {
 
             SwitchRow(
                 title = "推荐流自动预缓存",
-                subtitle = "刷新推荐流后，把队首几条视频整条下载到本地，点开秒开、断网可看",
+                subtitle = "下载队列变少时，按剩余空间把新的推荐视频整条下载到本地；点开秒开、断网可看",
                 checked = autoPrefetch,
                 onCheckedChange = {
                     autoPrefetch = it
@@ -173,7 +184,7 @@ fun SettingsScreen(onOpenLogin: () -> Unit = {}) {
 
             OptionRow(
                 title = "每次预取条数",
-                subtitle = "推荐流每页刷新时排队的视频数量",
+                subtitle = "下载队列变少时每次最多补充几条；实际还受剩余空间和单轮处理量限制",
                 options = CacheSettings.COUNT_OPTIONS.map { "$it 条" },
                 selectedIndex = CacheSettings.COUNT_OPTIONS.indexOf(count).coerceAtLeast(0),
                 onSelect = { index ->
@@ -279,6 +290,21 @@ fun SettingsScreen(onOpenLogin: () -> Unit = {}) {
             ) {
                 Text("清空屏蔽列表", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
             }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+            SectionTitle("界面")
+
+            SwitchRow(
+                title = "界面动画",
+                subtitle = "页面切换、列表入场、评论展开等过渡效果。关闭后所有界面直接切换；" +
+                    "系统「移除动画」打开时同样会关闭",
+                checked = uiMotion,
+                onCheckedChange = {
+                    uiMotion = it
+                    settings.uiMotion = it
+                },
+            )
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 

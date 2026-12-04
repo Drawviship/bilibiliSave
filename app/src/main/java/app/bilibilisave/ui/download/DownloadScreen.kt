@@ -1,6 +1,16 @@
 package app.bilibilisave.ui.download
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -50,6 +60,9 @@ import app.bilibilisave.media.cache.PrefetchQueue
 import app.bilibilisave.media.cache.PrefetchScheduler
 import app.bilibilisave.media.cache.VodCache
 import app.bilibilisave.ui.formatBytes
+import app.bilibilisave.ui.motion.LocalMotion
+import app.bilibilisave.ui.motion.Motion
+import app.bilibilisave.ui.motion.StaggeredEnter
 import app.bilibilisave.ui.rememberDownloadSpeed
 import kotlinx.coroutines.delay
 
@@ -100,6 +113,17 @@ fun DownloadScreen(onBack: () -> Unit) {
 
     val quotaFraction =
         if (quotaBytes > 0) (usedBytes.toFloat() / quotaBytes).coerceIn(0f, 1f) else 0f
+    val motion = LocalMotion.current
+    val animatedQuotaFraction by animateFloatAsState(
+        targetValue = quotaFraction,
+        animationSpec = motion.tweenSpec(450, easing = Motion.Eased),
+        label = "downloadQuotaFraction",
+    )
+    val animatedTrackFraction by animateFloatAsState(
+        targetValue = speed.fraction,
+        animationSpec = motion.tweenSpec(450, easing = Motion.Eased),
+        label = "downloadTrackFraction",
+    )
 
     Scaffold(
         topBar = {
@@ -129,16 +153,34 @@ fun DownloadScreen(onBack: () -> Unit) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = when {
-                            speed.active -> "正在下载"
-                            jobs.isNotEmpty() -> "等待开始"
-                            else -> "空闲"
+                    val statusText = when {
+                        speed.active -> "正在下载"
+                        jobs.isNotEmpty() -> "等待开始"
+                        else -> "空闲"
+                    }
+                    // Rolling the status vertically reads as "the state changed" instead of the
+                    // word being swapped in place between two polls.
+                    AnimatedContent(
+                        targetState = statusText,
+                        transitionSpec = {
+                            (slideInVertically(
+                                animationSpec = motion.tweenSpec(Motion.Standard, easing = Motion.Decelerate),
+                            ) { height -> height / 2 } + fadeIn(motion.tweenSpec(Motion.Standard)))
+                                .togetherWith(
+                                    slideOutVertically(
+                                        animationSpec = motion.tweenSpec(Motion.Quick, easing = Motion.Accelerate),
+                                    ) { height -> -height / 2 } + fadeOut(motion.tweenSpec(Motion.Quick)),
+                                )
                         },
-                        color = MaterialTheme.colorScheme.onBackground,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                        label = "downloadStatus",
+                    ) { text ->
+                        Text(
+                            text = text,
+                            color = MaterialTheme.colorScheme.onBackground,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                     Text(
                         text = if (speed.active) speed.text else "↓ 0 B/s",
                         color = if (speed.active) {
@@ -174,7 +216,7 @@ fun DownloadScreen(onBack: () -> Unit) {
                     )
                     if (speed.progressText != null) {
                         LinearProgressIndicator(
-                            progress = { speed.fraction },
+                            progress = { animatedTrackFraction },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(top = 6.dp)
@@ -194,7 +236,7 @@ fun DownloadScreen(onBack: () -> Unit) {
                     modifier = Modifier.padding(top = 6.dp),
                 )
                 LinearProgressIndicator(
-                    progress = { quotaFraction },
+                    progress = { animatedQuotaFraction },
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 8.dp)
@@ -222,7 +264,7 @@ fun DownloadScreen(onBack: () -> Unit) {
                 if (jobs.isEmpty()) {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text(
-                            text = "没有等待下载的内容。\n推荐页刷新后会按设置自动排队，" +
+                            text = "没有等待下载的内容。\n下载队列变少时，后台会按剩余空间自动补充；" +
                                 "缓存页只显示已经下载完成的视频。",
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             fontSize = 13.sp,
@@ -236,14 +278,26 @@ fun DownloadScreen(onBack: () -> Unit) {
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         itemsIndexed(jobs, key = { _, job -> "job_${job.bvid}" }) { index, job ->
-                            QueuedRow(
-                                job = job,
-                                position = index,
-                                onCancel = {
-                                    PrefetchQueue.remove(context, job.bvid)
-                                    actionTick++
-                                },
-                            )
+                            StaggeredEnter(
+                                index = index,
+                                // Cancelling a job shrinks the list instead of snapping it.
+                                modifier = Modifier.animateItem(
+                                    fadeInSpec = null,
+                                    fadeOutSpec = androidx.compose.animation.core.tween(160),
+                                    placementSpec = androidx.compose.animation.core.spring(
+                                        stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow,
+                                    ),
+                                ),
+                            ) {
+                                QueuedRow(
+                                    job = job,
+                                    position = index,
+                                    onCancel = {
+                                        PrefetchQueue.remove(context, job.bvid)
+                                        actionTick++
+                                    },
+                                )
+                            }
                         }
                     }
                 }
@@ -251,7 +305,11 @@ fun DownloadScreen(onBack: () -> Unit) {
 
             // Manual kick: with autoPrefetch off nothing ever schedules the worker, and even with
             // it on the user may want the queue to move now instead of on the next feed refresh.
-            if (jobs.isNotEmpty() && !speed.active) {
+            AnimatedVisibility(
+                visible = jobs.isNotEmpty() && !speed.active,
+                enter = expandVertically(motion.tweenSpec(Motion.Expand)) + fadeIn(motion.tweenSpec(Motion.Standard)),
+                exit = shrinkVertically(motion.tweenSpec(Motion.Standard)) + fadeOut(motion.tweenSpec(Motion.Quick)),
+            ) {
                 TextButton(
                     onClick = {
                         PrefetchScheduler.schedule(context)
@@ -265,7 +323,11 @@ fun DownloadScreen(onBack: () -> Unit) {
                 }
             }
 
-            if (jobs.isNotEmpty()) {
+            AnimatedVisibility(
+                visible = jobs.isNotEmpty(),
+                enter = expandVertically(motion.tweenSpec(Motion.Expand)) + fadeIn(motion.tweenSpec(Motion.Standard)),
+                exit = shrinkVertically(motion.tweenSpec(Motion.Standard)) + fadeOut(motion.tweenSpec(Motion.Quick)),
+            ) {
                 TextButton(
                     onClick = { confirmClear = true },
                     modifier = Modifier

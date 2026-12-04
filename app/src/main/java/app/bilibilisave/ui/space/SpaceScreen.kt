@@ -1,8 +1,13 @@
 package app.bilibilisave.ui.space
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,12 +16,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -48,6 +54,12 @@ import app.bilibilisave.core.model.SpaceVideo
 import app.bilibilisave.core.model.formatCount
 import app.bilibilisave.di.ServiceLocator
 import app.bilibilisave.media.cache.AvatarStore
+import app.bilibilisave.ui.motion.BouncingDots
+import app.bilibilisave.ui.motion.LocalMotion
+import app.bilibilisave.ui.motion.Motion
+import app.bilibilisave.ui.motion.ShimmerBlock
+import app.bilibilisave.ui.motion.StaggeredEnter
+import app.bilibilisave.ui.motion.pressScale
 import coil3.compose.AsyncImage
 
 /**
@@ -122,17 +134,16 @@ fun SpaceScreen(
             )
         },
     ) { innerPadding ->
+        val motion = LocalMotion.current
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            if (loading && videos.isEmpty()) {
-                CircularProgressIndicator(
-                    modifier = Modifier.align(Alignment.Center),
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            } else {
+            // The skeleton is an overlay that fades out over the real grid. Swapping the two with an
+            // `if/else` meant a fast response showed the skeleton for two or three frames, then
+            // replaced the whole page in one step — which is what looked wrong about this screen.
+            if (!(loading && videos.isEmpty())) {
                 LazyVerticalGrid(
                     state = gridState,
                     columns = GridCells.Fixed(2),
@@ -142,17 +153,24 @@ fun SpaceScreen(
                     modifier = Modifier.fillMaxSize(),
                 ) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
-                        SpaceHeader(
-                            mid = mid,
-                            name = name,
-                            faceUrl = faceUrl,
-                            follower = follower,
-                            videoCount = videos.size,
-                        )
+                        StaggeredEnter(index = 0) {
+                            SpaceHeader(
+                                mid = mid,
+                                name = name,
+                                faceUrl = faceUrl,
+                                follower = follower,
+                                videoCount = videos.size,
+                            )
+                        }
                     }
 
-                    items(videos, key = { it.videoKey }) { video ->
-                        SpaceVideoCard(video = video, onClick = { onOpenVideo(video) })
+                    itemsIndexed(videos, key = { _, video -> video.videoKey }) { index, video ->
+                        StaggeredEnter(
+                            index = index + 1,
+                            modifier = Modifier.animateItem(),
+                        ) {
+                            SpaceVideoCard(video = video, onClick = { onOpenVideo(video) })
+                        }
                     }
 
                     if (error != null) {
@@ -189,15 +207,25 @@ fun SpaceScreen(
                                     .padding(12.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
+                                BouncingDots()
                             }
                         }
                     }
                 }
+            }
+
+            AnimatedVisibility(
+                visible = loading && videos.isEmpty(),
+                // Nothing underneath to cover on the way in, so it appears at full opacity; it
+                // leaves on a fade that overlaps the first cards' own entrance.
+                enter = EnterTransition.None,
+                exit = fadeOut(motion.tweenSpec(200, easing = Motion.Eased)),
+            ) {
+                SpaceSkeleton(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.background),
+                )
             }
         }
     }
@@ -258,7 +286,16 @@ private fun SpaceHeader(
 
 @Composable
 private fun SpaceVideoCard(video: SpaceVideo, onClick: () -> Unit) {
-    Column(modifier = Modifier.clickable(onClick = onClick)) {
+    val interaction = remember { MutableInteractionSource() }
+    Column(
+        modifier = Modifier
+            .pressScale(interaction)
+            .clickable(
+                interactionSource = interaction,
+                indication = LocalIndication.current,
+                onClick = onClick,
+            ),
+    ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -327,6 +364,57 @@ private fun parseClock(text: String): Long {
             (parts[1].toLongOrNull() ?: 0) * 60 +
             (parts[2].toLongOrNull() ?: 0)
         else -> 0
+    }
+}
+
+/** Header + three rows of covers, matching the real grid so the page does not jump on load. */
+@Composable
+private fun SpaceSkeleton(modifier: Modifier = Modifier) {
+    Column(modifier = modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+        Row(
+            // Same vertical padding as the real header (8dp), otherwise the the first row of
+            // covers lands a few dp higher than in the loaded grid.
+            modifier = Modifier.padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ShimmerBlock(Modifier.size(56.dp), CircleShape)
+            Column(modifier = Modifier.padding(start = 12.dp)) {
+                ShimmerBlock(Modifier.size(width = 120.dp, height = 16.dp))
+                ShimmerBlock(
+                    Modifier
+                        .padding(top = 6.dp)
+                        .size(width = 84.dp, height = 11.dp),
+                )
+            }
+        }
+        repeat(3) {
+            Row(
+                modifier = Modifier.padding(top = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                repeat(2) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        ShimmerBlock(
+                            Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(16f / 9f),
+                        )
+                        ShimmerBlock(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp)
+                                .height(12.dp),
+                        )
+                        ShimmerBlock(
+                            Modifier
+                                .fillMaxWidth(0.6f)
+                                .padding(top = 4.dp)
+                                .height(10.dp),
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
