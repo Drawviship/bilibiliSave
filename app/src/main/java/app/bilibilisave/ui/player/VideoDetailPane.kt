@@ -1,6 +1,7 @@
 package app.bilibilisave.ui.player
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -441,6 +442,21 @@ private fun CommentRow(
         }
     }
 
+    // A thread that turns out to have nothing cached should say so *after* the load has failed,
+    // not the instant the request comes back empty: offline the request fails fast, and the block
+    // used to flip "loading dots" → "not cached" inside the expand animation, which read as a
+    // warning flashing on an innocent tap.
+    val shownRepliesEmpty = shownReplies.isEmpty()
+    var emptySettled by remember(comment.rpid) { mutableStateOf(false) }
+    LaunchedEffect(threadExpanded, shownLoading, shownRepliesEmpty) {
+        if (threadExpanded && !shownLoading && shownRepliesEmpty) {
+            delay(350)
+            emptySettled = true
+        } else {
+            emptySettled = false
+        }
+    }
+
     // Opening a thread on a comment that sits near the bottom used to expand it below the fold,
     // so the tap looked like it did nothing. The scroll now happens *after* the expand animation
     // has finished: scrolling while the height is still growing fights the animation and is the
@@ -546,7 +562,11 @@ private fun CommentRow(
                 Column(modifier = Modifier.fillMaxWidth()) {
                     // Cached replies render immediately; the network refresh (or its failure, which
                     // can take half a minute offline) must not hide what is already on disk.
-                    ThreadReplies(replies = shownReplies, loading = shownLoading)
+                    ThreadReplies(
+                        replies = shownReplies,
+                        loading = shownLoading,
+                        emptySettled = emptySettled,
+                    )
                     CollapseThreadBar(onClick = onOpenThread)
                 }
             }
@@ -617,30 +637,38 @@ private fun CollapseThreadBar(onClick: () -> Unit) {
  * loading for half a second.
  */
 @Composable
-private fun ThreadReplies(replies: List<Comment>, loading: Boolean) {
+private fun ThreadReplies(replies: List<Comment>, loading: Boolean, emptySettled: Boolean) {
+    val motion = LocalMotion.current
     val accentLine = MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
     Column(modifier = Modifier.padding(top = 2.dp)) {
         if (replies.isEmpty()) {
-            Row(
+            // Loading dots and "nothing cached" share one line and cross-fade. Hard-switching
+            // between them was the other half of the flash: the dots vanished and a warning text
+            // appeared in the same frame.
+            Crossfade(
+                targetState = loading || !emptySettled,
+                animationSpec = motion.tweenSpec(Motion.Standard, easing = Motion.Eased),
+                label = "threadEmpty",
                 modifier = Modifier.padding(top = 8.dp, start = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (loading) {
-                    BouncingDots(dotSize = 3.dp, spacing = 3.dp)
-                    Text(
-                        text = "正在加载回复",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontSize = 10.sp,
-                        modifier = Modifier.padding(start = 8.dp),
-                    )
-                } else {
-                    // Saying nothing here reads as a broken button: the thread simply was not part
-                    // of what the prefetcher managed to cache.
-                    Text(
-                        text = "回复未缓存，联网后可加载",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontSize = 10.sp,
-                    )
+            ) { isLoading ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (isLoading) {
+                        BouncingDots(dotSize = 3.dp, spacing = 3.dp)
+                        Text(
+                            text = "正在加载回复",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 10.sp,
+                            modifier = Modifier.padding(start = 8.dp),
+                        )
+                    } else {
+                        // Saying nothing here reads as a broken button: the thread simply was not
+                        // part of what the prefetcher managed to cache.
+                        Text(
+                            text = "暂无已缓存的回复，联网后会补齐",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 10.sp,
+                        )
+                    }
                 }
             }
         } else {
