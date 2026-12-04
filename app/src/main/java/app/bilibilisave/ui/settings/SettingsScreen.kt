@@ -65,6 +65,7 @@ fun SettingsScreen(onOpenLogin: () -> Unit = {}) {
     var wifiOnly by remember { mutableStateOf(settings.wifiOnly) }
     var count by remember { mutableIntStateOf(settings.prefetchCount) }
     var maxDuration by remember { mutableIntStateOf(settings.maxDurationMinutes) }
+    var downloadThreads by remember { mutableIntStateOf(settings.downloadThreads) }
     var quotaGb by remember { mutableIntStateOf(settings.quotaGb) }
     var commentMb by remember { mutableIntStateOf(settings.commentCacheMb) }
     var deleteAfterWatch by remember { mutableStateOf(settings.deleteAfterWatch) }
@@ -192,6 +193,17 @@ fun SettingsScreen(onOpenLogin: () -> Unit = {}) {
                 },
             )
 
+            OptionRow(
+                title = "下载并发数",
+                subtitle = "视频按 4MB 分段并发拉取，音频同时下载；1 = 单线程顺序。下一条视频生效",
+                options = CacheSettings.THREAD_OPTIONS.map { if (it == 1) "单线程" else "$it 线程" },
+                selectedIndex = CacheSettings.THREAD_OPTIONS.indexOf(downloadThreads).coerceAtLeast(0),
+                onSelect = { index ->
+                    downloadThreads = CacheSettings.THREAD_OPTIONS[index]
+                    settings.downloadThreads = downloadThreads
+                },
+            )
+
             HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
             SectionTitle("磁盘")
@@ -274,7 +286,7 @@ fun SettingsScreen(onOpenLogin: () -> Unit = {}) {
 
             InfoRow("版本", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
             InfoRow("构建", BuildConfig.BUILD_STAMP)
-            InfoRow("用途", "个人自用，不公开分发")
+            InfoRow("用途", "开源第三方客户端，仅供学习与个人使用")
             InfoRow("播放内核", "media3 / ExoPlayer")
             InfoRow("缓存方式", "SimpleCache + LRU（只存字节，URL 不持久化）")
 

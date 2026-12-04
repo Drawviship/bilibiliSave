@@ -2,6 +2,8 @@
 .gradle/
 local.properties
 .idea/
+.vscode/
+.fleet/
 .DS_Store
 build/
 captures/
@@ -9,9 +11,12 @@ captures/
 .cxx/
 *.apk
 *.aab
+*.jks
 *.keystore
 signing.properties
 .kotlin/
+*.hprof
+**/hs_err_pid*.log
 
 # Local scratch: login QR codes, captured cookies, adb screenshots, helper scripts.
 .tmp/

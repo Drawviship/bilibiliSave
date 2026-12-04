@@ -1,6 +1,6 @@
 # bilibiliSave
 
-`v0.2.1` · Android 26+ · Kotlin + Jetpack Compose
+`v0.3.0` · Android 26+ · Kotlin + Jetpack Compose · GPL-3.0
 
 一个 **Android 单端** 的 B 站第三方客户端。与常见竞品不同，它的核心特色不是「刷得更爽」，而是
 **推荐流驱动的自动预缓存**：后台沿着推荐流（从第 3 页起，避开首页那几屏）自己往后翻，把翻到的视频
@@ -8,9 +8,13 @@
 首页的推荐流只负责展示与续命，不再决定缓存什么。交互遵循 B 站传统观看模式（信息流 → 播放页），
 不做抖音式全屏竖滑。
 
-> **用途声明**：本项目仅作者个人自用、本地构建、不公开分发、不上架。不实现番剧解锁、
-> 批量搬运、验证码绕过等能力。B 站接口文档仓库 `bilibili-API-collect` 已于 2026-01 收律师函关停，
-> `PiliPala` 于 2025-07 收侵权告知函停更，公开发布此类似项目存在明确法律风险。
+> **项目性质**：非官方第三方客户端，与哔哩哔哩及其关联公司无任何隶属关系。仅用于学习
+> Android 客户端开发与个人离线观看，不实现番剧解锁、批量搬运、验证码绕过等能力；遇到风控
+> （`-352` / `-412`）直接报错而不做规避。
+>
+> **风险提示**：B 站接口文档仓库 `bilibili-API-collect` 已于 2026-01 收律师函关停，
+> `PiliPala` 于 2025-07 收侵权告知函停更。公开发布同类项目存在法律风险，请自行评估后再
+> 使用或分发本软件。
 
 ## 当前状态（可用）
 
@@ -31,8 +35,8 @@
 | 缓存管理页（占用统计、排序、单条删除、清空） | ✅ 删除一条实测释放 172MB |
 | 预取策略设置（开关/条数/时长上限/Wi-Fi/配额） | ✅ 生效（关掉后不再预取） |
 | 不感兴趣（本地屏蔽类似内容 + 上报 B 站） | ✅ 已实现（长按卡片） |
-| 搜索 / 动态 / 收藏 / 稍后再看 | ⏳ 待实现（ROADMAP M4） |
-| 竖屏 Story 流 | ❌ 已放弃（见 [`docs/ROADMAP.md`](docs/ROADMAP.md) ADR-001） |
+| 搜索 / 动态 / 收藏 / 稍后再看 | ⏳ 待实现 |
+| 竖屏 Story 流 | ❌ 已放弃 |
 | 评论/弹幕发送 | ⏳ 待评估（需 csrf + WBI + 可能的验证码） |
 
 ## 技术栈
@@ -230,16 +234,20 @@ WBI 签名，每页 25 条），点任意投稿直接进播放页。
 - 版本规则见 [`docs/VERSIONING.md`](docs/VERSIONING.md)：**0.x 阶段，MINOR 加功能并允许破坏，
   PATCH 只修 bug**；`versionCode = major * 10000 + minor * 100 + patch`（`0.2.1` → `201`）。
 - 变更记录见 [`CHANGELOG.md`](CHANGELOG.md)（Keep a Changelog 格式，按 SemVer 分组）。
-- 路线图与决策见 [`docs/ROADMAP.md`](docs/ROADMAP.md)（含"放弃 Story 流"的 ADR-001）。
+- 路线图与决策不再单独维护文档，未完成项直接列在下方「[待办](#待办)」。
 - 最近一轮缺陷审查（63 条）见 [`docs/BUG_AUDIT_2026-12.md`](docs/BUG_AUDIT_2026-12.md)。
 
 ## 构建与安装
 
 ```powershell
-# 首次需要本地代理下载依赖（gradle.properties 已配置 127.0.0.1:7890）
+git clone https://github.com/Drawviship/bilibiliSave.git
+cd bilibiliSave
 .\gradlew.bat :app:assembleDebug
 adb install -r app\build\outputs\apk\debug\app-debug.apk
 ```
+
+需要 JDK 17+ 与 Android SDK（`compileSdk 37.2`）。Gradle 默认直连 Maven/Google 仓库；
+如果你的网络需要代理，把代理配置写在 `~/.gradle/gradle.properties`（不要提交到仓库）。
 
 **注意**：`compileSdk = 37` + `compileSdkMinor = 2` 需要 `platforms;android-37.2`：
 
@@ -260,16 +268,34 @@ Set-Content pkg.txt 'platforms;android-37.2'
 - 单条 1080P 视频可能达到 200-500MB，20 分钟上限仍可能一条吃掉 1/6 配额。
 - 配额修改即时生效（`AdaptiveEvictor` 每次决策都读当前上限，`VodCache.updateQuota()` 立即 trim）。
 - 弹幕只渲染滚动与顶部/底部三种，高级弹幕（JSON 定位）与 BAS 弹幕跳过。
-- 未做后台播放：App 退到后台会暂停（`MediaSessionService` 已列入 ROADMAP M3）。
+- 未做后台播放：App 退到后台会暂停（`MediaSessionService` 已在待办中）。
 - 未做 `gaia` 风控绕过，遇到 `-352` 明确报错而不是硬闯。
 
-## 待办（按里程碑）
+## 待办
 
-完整路线见 [`docs/ROADMAP.md`](docs/ROADMAP.md)，这里只列条目：
+- 画中画、后台播放（`MediaSessionService`）、连播、分P 切换
+- 预取单条体积上限、充电/电量约束
+- 搜索 / 收藏 / 稍后再看 / 动态 / UP 空间分页 / 相关推荐
+- 手动下载、缓存导出导入、订阅式预取
+- 弹幕发送（`/x/v2/dm/post`，需 WBI + csrf，需单独评估）
+- ~~竖屏 Story 流~~（已放弃）
 
-- M3 画中画、后台播放（`MediaSessionService`）、连播、分P 切换
-- M3.5 预取单条体积上限、充电/电量约束
-- M4 搜索 / 收藏 / 稍后再看 / 动态 / UP 空间分页 / 相关推荐
-- M5 手动下载、缓存导出导入、订阅式预取
-- M8 弹幕发送（`/x/v2/dm/post`，需 WBI + csrf，需单独评估）
-- ~~竖屏 Story 流~~（已放弃，见 ADR-001）
+## 参与贡献
+
+欢迎 issue 与 PR。提交前请确认：
+
+1. `.\gradlew.bat :app:assembleDebug` 通过；
+2. 阅读 [`AGENTS.md`](AGENTS.md) 中的缓存设计约定与"踩过的坑"，改动缓存/下载路径前先对齐；
+3. 不提交 cookie、`local.properties`、签名文件或任何真实账号数据。
+
+不接受番剧解锁、批量搬运、验证码自动识别、`buvid_fp` 伪造、gaia 挑战破解等风控绕过类改动。
+
+## 许可证
+
+本项目以 [GNU General Public License v3.0](LICENSE) 发布。你可以自由使用、修改和分发本软件，
+但分发修改版时必须同样以 GPL-3.0 公开源代码，且本软件不提供任何担保。
+
+## 免责声明
+
+所有视频、弹幕、评论内容的版权归原权利人所有。本软件只提供播放与本地缓存能力，不存储、
+不分发任何内容，也不代表哔哩哔哩官方立场。使用本软件产生的一切后果由使用者自行承担。

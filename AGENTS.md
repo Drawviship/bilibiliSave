@@ -9,11 +9,11 @@ Android 单端 B 站第三方客户端，核心特色是**推荐流驱动的自�
 
 ## 硬约束
 
-- **仅作者个人自用、本地构建、不公开分发**。不要引入番剧解锁、批量搬运、验证码自动识别、
+- **以 GPL-3.0 开源、本地构建、不上架应用商店**。不要引入番剧解锁、批量搬运、验证码自动识别、
   `buvid_fp` 伪造、gaia 挑战破解。`bili_ticket` / `buvid3` / `_uuid` / 头部一致性属于"像正常客户端"，
-  可以做；再往下就是绕过风控，不做。
+  可以做；再往下就是绕过风控，不做。这类改动即使以 PR 形式提交也一律拒收。
 - 遇到 `-352` / `-412` 就明确报错，不要重试风暴。
-- 用户数据（cookie）只存 SharedPreferences，不上传任何地方。
+- 用户数据（cookie）只存 SharedPreferences，不上传任何地方，也不要写进日志或崩溃上报。
 
 ## 构建与验证
 
@@ -84,10 +84,19 @@ ui/           feed / player / cache / download / history / login / space / setti
 11. **首页不喂缓存队列**：`ServiceLocator.observeFeedPage()` 只刷新保留时钟并确保 Worker 在跑，
     不往队列里塞视频；缓存的**内容**永远由 `PrefetchWorker.refill()` 从 `feedSource` 的第 3 页
     起自己翻（`REFILL_START_PAGE = 3`，包到 20 页），所以缓存里不会出现首页那几屏。
-12. **下载速度靠手动拷贝循环**：`VodCache.downloadTrack` 不再用 `CacheWriter`，而是自己
-    `CacheDataSource.read` 循环，每块调用 `DownloadMeter.onBytes`。推荐页右上角、缓存页顶部
-   下载入口和下载页头部的"↓ X MB/s"都来自 `DownloadMeter`（2.5 秒滑窗，静默 2.5 秒归零）；
-    只有视频/音频轨的字节计入，评论/弹幕阶段速度显示 0 但"正在缓存"仍在。
+12. **下载是多线程分段 + 双轨并行**：`media/cache/TrackDownloader` 先 `probe`（`Range: bytes=0-0`
+    看是否 206 与 `Content-Range` 总长），支持 Range 时把视频轨按 4MB 切成互不重叠的段，
+    每段一个 `CacheDataSource` + `DataSpec(position, length)` 并发读（`Semaphore` 限流，
+    全局共享），音频轨同时用单流下载。**不要手写 `SimpleCache.startFile/commitFile`**：
+    `CacheDataSource`/`CacheDataSink` 已经把每段写成独立 span、补洞、commit 和释放 hole 都做完了。
+    服务器无视 Range 返回 200 时必须降级单线程（`probe.supportsRange == false`），否则 200 的
+    响应体会从段偏移写进缓存，整轨永久损坏。已缓存段用 `cache.getCachedBytes(key, start, len)`
+    跳过（断点续传）。`DownloadMeter.onBytes` 由 `OkHttpDataSource` 的 `TransferListener`
+    上报，只统计真实网络字节。推荐页右上角、缓存页顶部下载入口和下载页头部的"↓ X MB/s"都来自
+    `DownloadMeter`（2.5 秒滑窗，静默 2.5 秒归零）；评论/弹幕阶段速度显示 0 但"正在缓存"仍在。
+    `DownloadMeter.setTotal/setDone/progress` 提供本次下载进度（下载页进度条）。
+    播放让路由 `TrackDownloader.YieldToPlayback` 承担：每 512KB 检查 `PlaybackGuard.isActive`，
+    `PrefetchEngine` 捕获后返回 false（任务重新入队，已写完的段保留）。
 
 ## 踩过的坑（按踩坑代价排序）
 
