@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import app.bilibilisave.core.net.BiliCookieJar
 import app.bilibilisave.core.net.BiliHttp
+import app.bilibilisave.core.net.NetworkMonitor
 import app.bilibilisave.core.net.WbiSigner
 import app.bilibilisave.core.model.FeedItem
 import app.bilibilisave.data.AccountStore
@@ -18,6 +19,7 @@ import app.bilibilisave.media.cache.DislikeStore
 import app.bilibilisave.media.cache.PlaybackGuard
 import app.bilibilisave.media.cache.PrefetchQueue
 import app.bilibilisave.media.cache.PrefetchScheduler
+import app.bilibilisave.media.cache.ThreadHintStore
 import app.bilibilisave.media.cache.VodCache
 import app.bilibilisave.media.cache.WatchHistory
 import kotlinx.coroutines.CoroutineScope
@@ -36,6 +38,14 @@ object ServiceLocator {
         private set
 
     lateinit var httpClient: OkHttpClient
+        private set
+
+    /**
+     * Same connection pool and dispatcher as [httpClient], but without the 40 s whole-call
+     * deadline: a single DASH track takes minutes to transfer, so media reads must not inherit
+     * the API's budget. See [BiliHttp.mediaClient].
+     */
+    lateinit var mediaClient: OkHttpClient
         private set
 
     lateinit var wbiSigner: WbiSigner
@@ -61,6 +71,7 @@ object ServiceLocator {
             val prefs = app.getSharedPreferences("bili_cookies", Context.MODE_PRIVATE)
             cookieJar = BiliCookieJar(prefs)
             httpClient = BiliHttp.createClient(cookieJar)
+            mediaClient = BiliHttp.mediaClient(httpClient)
             wbiSigner = WbiSigner(httpClient)
             api = BiliApi(httpClient, wbiSigner, cookieJar)
             settings = CacheSettings.get(app)
@@ -69,6 +80,7 @@ object ServiceLocator {
             CachedMetaStore.init(app)
             DanmakuStore.init(app)
             CommentStore.init(app, settings.commentCacheBytes)
+            ThreadHintStore.init(app)
             WatchHistory.init(app)
             DislikeStore.init(app)
             PrefetchQueue.init(app)
@@ -134,8 +146,22 @@ object ServiceLocator {
     fun refreshAccount() {
         if (!initialized) return
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            val nav = runCatching { api.navInfo() }.getOrNull() ?: return@launch
-            AccountStore.updateFromNav(nav)
+            val (code, nav) = runCatching { api.navInfoChecked() }.getOrNull() ?: return@launch
+            val data = nav ?: return@launch
+            // Only trust a request the server actually answered: a risk-control reply also
+            // carries `isLogin == false`, and signing the user out on a transient blip would be
+            // far worse than a stale cookie surviving until the next refresh.
+            if (code != 0) return@launch
+            if (!data.isLogin || data.mid <= 0) {
+                // A definitive "not logged in" means the stored SESSDATA is dead (expired, or
+                // the session was killed elsewhere). Clearing only the cached profile left the
+                // dead cookie in the jar, so every later start re-sent it and looked logged-in
+                // to the local checks while every API call answered -101.
+                cookieJar.clearSession()
+                AccountStore.clear()
+            } else {
+                AccountStore.updateFromNav(data)
+            }
         }
     }
 
@@ -166,12 +192,5 @@ object ServiceLocator {
      * Lets the player turn "connection closed" into a sentence a human can act on: being offline
      * without a cached copy is not an app failure.
      */
-    fun isOnline(context: Context = appContext): Boolean {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return false
-        val network = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(network) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-    }
+    fun isOnline(context: Context = appContext): Boolean = NetworkMonitor.online.value
 }

@@ -63,6 +63,7 @@ object PrefetchQueue {
     }
 
     /** Adds feed items, de-duplicating against the queue and the on-disk cache. */
+    @Synchronized
     fun submit(
         context: Context,
         items: List<FeedItem>,
@@ -114,8 +115,9 @@ object PrefetchQueue {
                     skipCached++
                     return@forEachIndexed
                 }
-                // Watch-ahead queue: never spend disk on something already watched.
-                if (WatchHistory.isWatched(key)) {
+                // Watch-ahead queue: skip what is genuinely finished. Merely having opened it once
+                // (the player records an open on startup) must not free its cache slot.
+                if (WatchHistory.isFinished(key)) {
                     skipWatched++
                     return@forEachIndexed
                 }

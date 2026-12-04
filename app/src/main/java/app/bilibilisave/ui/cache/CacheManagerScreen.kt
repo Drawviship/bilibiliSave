@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -53,8 +52,6 @@ import app.bilibilisave.media.cache.CachedMeta
 import app.bilibilisave.media.cache.CachedMetaStore
 import app.bilibilisave.media.cache.CommentStore
 import app.bilibilisave.media.cache.DanmakuStore
-import app.bilibilisave.media.cache.DownloadMeter
-import app.bilibilisave.media.cache.PrefetchJob
 import app.bilibilisave.media.cache.PrefetchQueue
 import app.bilibilisave.media.cache.VodCache
 import app.bilibilisave.media.cache.WatchHistory
@@ -71,6 +68,7 @@ import kotlinx.coroutines.delay
 @Composable
 fun CacheManagerScreen(
     onOpenVideo: (CachedMeta) -> Unit = {},
+    onOpenDownloads: () -> Unit = {},
 ) {
 
     var sortBySize by remember { mutableStateOf(false) }
@@ -87,8 +85,11 @@ fun CacheManagerScreen(
     // nothing.
     var metas by remember { mutableStateOf(CachedMetaStore.all()) }
     var totalBytes by remember { mutableLongStateOf(VodCache.sizeBytes()) }
-    var queued by remember { mutableIntStateOf(PrefetchQueue.all(context).size) }
-    var jobs by remember { mutableStateOf(PrefetchQueue.all(context)) }
+    // Only metadata whose bytes are complete may show up here: the page is a library of playable
+    // copies, and the queue (waiting / partially downloaded videos) lives on its own screen.
+    var completeKeys by remember { mutableStateOf(metas.map { it.bvid }.toSet()) }
+    // The download entry only needs a count; the queue rows themselves belong to DownloadScreen.
+    var queued by remember { mutableIntStateOf(PrefetchQueue.pendingCount(context)) }
     // Comment/danmaku footprint per entry, resolved off the main thread: each value is a directory
     // listing of the sidecar stores, which is far too slow for 200+ rows on recomposition.
     var extras by remember { mutableStateOf<Map<String, Extras>>(emptyMap()) }
@@ -101,18 +102,22 @@ fun CacheManagerScreen(
         val all = CachedMetaStore.all()
         metas = all
         totalBytes = VodCache.sizeBytes()
-        val pendingJobs = PrefetchQueue.all(context)
-        jobs = pendingJobs
-        queued = pendingJobs.size
+        queued = PrefetchQueue.pendingCount(context)
         reclaimable = VodCache.reclaimableBytes()
     }
 
     LaunchedEffect(metas) {
         if (metas.isEmpty()) {
+            completeKeys = emptySet()
             extras = emptyMap()
             sidecarBytes = 0L
         } else {
             withContext(Dispatchers.IO) {
+                // A metadata entry can exist while one of its two tracks is missing (an aborted
+                // download, or an evictor pass that only took the audio bytes). Listing it would
+                // put an unplayable row in a page that promises offline playback, so only fully
+                // cached entries are shown; `reconcile()` deletes the leftovers.
+                completeKeys = metas.filter { VodCache.isFullyCached(it) }.map { it.bvid }.toSet()
                 extras = metas.associate { meta ->
                     meta.bvid to Extras(
                         comments = CommentStore.sizeFor(meta.bvid),
@@ -145,15 +150,22 @@ fun CacheManagerScreen(
         }
     }
 
-    val pending = remember(metas) { metas.filterNot { WatchHistory.isCompleted(it.bvid) } }
-    val watched = remember(metas) { metas.filter { WatchHistory.isCompleted(it.bvid) } }
+    val completeMetas = remember(metas, completeKeys) { metas.filter { it.bvid in completeKeys } }
+    val pending = remember(completeMetas) {
+        completeMetas.filterNot { WatchHistory.isCompleted(it.bvid) }
+    }
+    val watched = remember(completeMetas) {
+        completeMetas.filter { WatchHistory.isCompleted(it.bvid) }
+    }
     val quotaBytes = ServiceLocator.settings.quotaBytes
     val downloadSpeed = rememberDownloadSpeed()
 
     val base = if (showWatched) watched else pending
     // Sizes are resolved once per data change instead of inside the comparator: sorting 100 items
     // by `metaSizeBytes` means O(n log n) Media3 index lookups per pass.
-    val sizeMap = remember(metas) { metas.associate { it.bvid to VodCache.metaSizeBytes(it) } }
+    val sizeMap = remember(completeMetas) {
+        completeMetas.associate { it.bvid to VodCache.metaSizeBytes(it) }
+    }
     val sorted = remember(base, sortBySize, sizeMap, showWatched) {
         when {
             sortBySize -> base.sortedByDescending { sizeMap[it.bvid] ?: 0L }
@@ -215,18 +227,8 @@ fun CacheManagerScreen(
                 )
                 Text(
                     text = buildString {
-                        append("只缓存还没看过的视频；看到 90% 以上算已看")
+                        append("只列已下载完成、可离线播放的视频；看到 90% 以上算已看")
                         if (ServiceLocator.settings.deleteAfterWatch) append("，届时自动释放磁盘")
-                        if (downloadSpeed.active) {
-                            // The speed is the only sign of life while a video downloads: the row
-                            // itself moves from the queue to the list only when it is finished.
-                            append("。正在缓存 ${downloadSpeed.text}")
-                            DownloadMeter.currentTitle?.let { title ->
-                                append("（${title.take(18)}）")
-                            }
-                        } else if (queued > 0) {
-                            append("。后台还有 $queued 条待下载")
-                        }
                         if (sidecarBytes > 0) {
                             append("。评论与弹幕 ${formatBytes(sidecarBytes)}（随视频一起离线可用）")
                         }
@@ -235,6 +237,46 @@ fun CacheManagerScreen(
                     fontSize = 11.sp,
                     modifier = Modifier.padding(top = 6.dp),
                 )
+
+                // One-line entry to the download queue. The cache page deliberately stopped
+                // listing videos that are still downloading — mixing "waiting" rows into a page of
+                // playable copies made it claim things that could not be opened offline.
+                if (queued > 0 || downloadSpeed.active) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
+                            .clickable(onClick = onOpenDownloads)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (downloadSpeed.active) {
+                                    "正在下载 ${downloadSpeed.text}"
+                                } else {
+                                    "等待下载 $queued 条"
+                                },
+                                color = MaterialTheme.colorScheme.onBackground,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "下载队列在单独页面管理",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontSize = 10.sp,
+                                modifier = Modifier.padding(top = 2.dp),
+                            )
+                        }
+                        Text(
+                            text = "查看 ›",
+                            color = MaterialTheme.colorScheme.primary,
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
             }
 
             Row(
@@ -244,7 +286,7 @@ fun CacheManagerScreen(
                 FilterChip(
                     selected = !showWatched,
                     onClick = { showWatched = false },
-                    label = { Text("待看 ${pending.size}" + if (queued > 0) " (+$queued)" else "") },
+                    label = { Text("待看 ${pending.size}") },
                 )
                 FilterChip(
                     selected = showWatched,
@@ -262,7 +304,7 @@ fun CacheManagerScreen(
             // if/else the column collapsed to the height of its four rows and left the action
             // buttons floating in the middle of the screen.
             Box(modifier = Modifier.weight(1f)) {
-            if (sorted.isEmpty() && jobs.isEmpty()) {
+            if (sorted.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
                         text = if (showWatched) {
@@ -281,20 +323,6 @@ fun CacheManagerScreen(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    // Downloading/queued videos first: they are what the "已用" bar is about to
-                    // grow into, and the user needs a way to cancel a prefetch they no longer want.
-                    if (!showWatched) {
-                        itemsIndexed(jobs, key = { _, job -> "job_${job.bvid}" }) { index, job ->
-                            QueuedRow(
-                                job = job,
-                                position = index,
-                                onCancel = {
-                                    PrefetchQueue.remove(context, job.bvid)
-                                    reload()
-                                },
-                            )
-                        }
-                    }
                     items(sorted, key = { it.bvid }) { meta ->
                         CachedRow(
                             meta = meta,
@@ -302,8 +330,12 @@ fun CacheManagerScreen(
                             extras = extras[meta.bvid],
                             onClick = { onOpenVideo(meta) },
                             onDelete = {
-                                VodCache.removeCached(meta)
-                                reload()
+                                // Deleting a track removes files and index rows; on a slow device
+                                // that is visible as a frozen tap on the main thread.
+                                scope.launch {
+                                    withContext(Dispatchers.IO) { VodCache.removeCached(meta) }
+                                    reload()
+                                }
                             },
                         )
                     }
@@ -354,9 +386,13 @@ fun CacheManagerScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        VodCache.clearAllCached()
-                        confirmClear = false
-                        reload()
+                        // `clearAllCached` also sweeps the danmaku/comment sidecars — a multi-GB
+                        // delete loop must not run between the tap and the next frame.
+                        scope.launch {
+                            withContext(Dispatchers.IO) { VodCache.clearAllCached() }
+                            confirmClear = false
+                            reload()
+                        }
                     },
                 ) { Text("清空", color = MaterialTheme.colorScheme.error) }
             },
@@ -450,66 +486,3 @@ private fun CachedRow(
 /** Sidecar (comment + danmaku) footprint of one cached video. */
 private data class Extras(val comments: Long, val danmaku: Long)
 
-/**
- * A queued/being-downloaded video. It has no bytes yet, so the row shows the queue position
- * rather than a size, and offers a cancel action that removes it from the work queue.
- */
-@Composable
-private fun QueuedRow(
-    job: PrefetchJob,
-    position: Int,
-    onCancel: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .padding(vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(
-            modifier = Modifier
-                .size(width = 120.dp, height = 68.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant),
-            contentAlignment = Alignment.Center,
-        ) {
-            AsyncImage(
-                model = job.cover,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .padding(horizontal = 10.dp),
-        ) {
-            Text(
-                text = job.title.orEmpty(),
-                color = MaterialTheme.colorScheme.onBackground,
-                fontSize = 13.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = buildString {
-                    if (job.attempts > 0) {
-                        append("重试中（第 ").append(job.attempts + 1).append(" 次）")
-                    } else {
-                        append("等待下载")
-                    }
-                    append(" · 第 ").append(position + 1).append(" 位")
-                    if (job.duration > 0) append(" · ").append(formatDuration(job.duration))
-                },
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontSize = 11.sp,
-                modifier = Modifier.padding(top = 4.dp),
-            )
-        }
-        TextButton(onClick = onCancel) {
-            Text("取消", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
-        }
-    }
-}

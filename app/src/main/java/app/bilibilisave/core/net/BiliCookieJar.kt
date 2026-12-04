@@ -39,16 +39,36 @@ class BiliCookieJar(
         prefs.edit().putString(KEY_SERIALIZED, raw).apply()
     }
 
+    /**
+     * Applies `Set-Cookie`.
+     *
+     * Deletion used to be ignored: `SESSDATA=; Max-Age=0` (logout, or the session being killed
+     * server-side) was stored as an empty value, `has("SESSDATA")` stayed true, and every
+     * request carried `SESSDATA=`. Now a tombstone removes the cookie instead of storing it.
+     */
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
         if (cookies.isEmpty()) return
-        cookies.forEach { this.cookies[it.name] = it.value }
-        persist()
+        val now = System.currentTimeMillis()
+        var changed = false
+        cookies.forEach { cookie ->
+            if (isInternal(cookie.name)) return@forEach
+            val deleted = cookie.value.isEmpty() || cookie.expiresAt <= now
+            changed = if (deleted) {
+                this.cookies.remove(cookie.name) != null || changed
+            } else {
+                this.cookies[cookie.name] = cookie.value
+                true
+            }
+        }
+        if (changed) persist()
     }
 
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
         if (!isBilibiliHost(url.host)) return emptyList()
         val host = url.host
-        return cookies.map { (name, value) ->
+        return cookies.entries.mapNotNull { (name, value) ->
+            // Internal bookkeeping (ticket expiry) and blank tombstones must never be sent.
+            if (isInternal(name) || value.isBlank()) return@mapNotNull null
             Cookie.Builder()
                 .name(name)
                 .value(value)
@@ -61,15 +81,21 @@ class BiliCookieJar(
     private fun isBilibiliHost(host: String): Boolean =
         host == "bilibili.com" || host.endsWith(".bilibili.com") || host.endsWith(".hdslb.com")
 
+    private fun isInternal(name: String): Boolean = name in INTERNAL_KEYS
+
     operator fun get(name: String): String? = cookies[name]
 
     fun put(name: String, value: String) {
+        if (value.isBlank()) {
+            remove(name)
+            return
+        }
         cookies[name] = value
         persist()
     }
 
     fun putAll(values: Map<String, String>) {
-        cookies.putAll(values)
+        cookies.putAll(values.filterValues { it.isNotBlank() })
         persist()
     }
 
@@ -77,9 +103,30 @@ class BiliCookieJar(
         if (cookies.remove(name) != null) persist()
     }
 
+    // ---------------------------------------------------------------------------------------
+    // App-internal metadata
+    // ---------------------------------------------------------------------------------------
+
+    /**
+     * Stores app bookkeeping (e.g. the `bili_ticket` expiry) next to the jar.
+     *
+     * It shares the preferences file but lives under a separate prefix, so it can never leak
+     * into [loadForRequest] / [cookieHeader] as a `Cookie` header.
+     */
+    fun putMeta(name: String, value: String) {
+        prefs.edit().putString(META_PREFIX + name, value).apply()
+    }
+
+    fun getMeta(name: String): String? = prefs.getString(META_PREFIX + name, null)
+
+    fun removeMeta(name: String) {
+        prefs.edit().remove(META_PREFIX + name).apply()
+    }
+
     /** Drops the session cookies but keeps the device identity (`buvid3` / `_uuid`). */
     fun clearSession() {
         SESSION_KEYS.forEach { cookies.remove(it) }
+        removeMeta("bili_ticket_expires")
         persist()
     }
 
@@ -87,17 +134,24 @@ class BiliCookieJar(
 
     /** Raw `k=v; k=v` header used by media3's data source (no CookieJar there). */
     fun cookieHeader(): String =
-        cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        cookies.entries
+            .filter { (name, value) -> !isInternal(name) && value.isNotBlank() }
+            .joinToString("; ") { "${it.key}=${it.value}" }
 
-    fun snapshot(): Map<String, String> = LinkedHashMap(cookies)
+    fun snapshot(): Map<String, String> =
+        cookies.filterKeys { !isInternal(it) }.let(::LinkedHashMap)
 
     fun clear() {
         cookies.clear()
-        prefs.edit().remove(KEY_SERIALIZED).apply()
+        prefs.edit().remove(KEY_SERIALIZED).remove(META_PREFIX + "bili_ticket_expires").apply()
     }
 
     private companion object {
         const val KEY_SERIALIZED = "cookies_v1"
+        const val META_PREFIX = "meta_"
+
+        /** Stored in [cookies] by older builds, never a real cookie; never send it. */
+        val INTERNAL_KEYS = setOf("bili_ticket_expires")
 
         /** Cookies that only exist because someone logged in. */
         val SESSION_KEYS = listOf(

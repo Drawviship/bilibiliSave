@@ -112,12 +112,19 @@ fun HistoryScreen(onOpenVideo: (FeedItem) -> Unit = {}) {
             loadingMore = true
             runCatching { ServiceLocator.api.remoteHistory(cursorMax, cursorViewAt) }
                 .onSuccess { data ->
-                    if (data.list.isEmpty()) {
-                        endReached = true
-                    } else {
-                        remoteItems = remoteItems + data.list
-                        cursorMax = data.cursor?.max ?: cursorMax
-                        cursorViewAt = data.cursor?.viewAt ?: cursorViewAt
+                    val cursor = data.cursor
+                    // A null/empty cursor is the server's "no more pages". Leaving `endReached`
+                    // false made the list request the same page again; appending it twice also
+                    // duplicated LazyColumn keys ("Key was already used" crash).
+                    if (data.list.isEmpty() || cursor == null) endReached = true
+                    if (data.list.isNotEmpty()) {
+                        val known = remoteItems.mapTo(HashSet()) {
+                            it.videoKey.ifBlank { it.title }
+                        }
+                        val fresh = data.list.filter { known.add(it.videoKey.ifBlank { it.title }) }
+                        remoteItems = remoteItems + fresh
+                        cursor?.max?.let { cursorMax = it }
+                        cursor?.viewAt?.let { cursorViewAt = it }
                     }
                 }
             loadingMore = false

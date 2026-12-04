@@ -6,7 +6,9 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import app.bilibilisave.core.model.FeedSource
+import app.bilibilisave.core.net.BiliApiException
 import app.bilibilisave.di.ServiceLocator
+import java.io.IOException
 
 /**
  * Runs the prefetch queue outside the UI lifecycle.
@@ -72,7 +74,7 @@ class PrefetchWorker(
                 refills++
                 continue
             }
-            val ok = PrefetchEngine.prefetchOne(job, ServiceLocator.api, ServiceLocator.httpClient)
+            val ok = PrefetchEngine.prefetchOne(job, ServiceLocator.api, ServiceLocator.mediaClient)
             if (!ok) {
                 // Re-queue instead of dropping: `next()` already removed the job, and a transient
                 // throttle would otherwise make the "等待下载" row vanish without a cached video.
@@ -131,26 +133,49 @@ class PrefetchWorker(
         val source = settings.feedSource
         val prefs = applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val key = "cursor_${source.storageValue}"
-        // Start past the first pages on purpose: page 1 is exactly what the home screen shows,
-        // and a worker that re-fetches it caches a duplicate of the visible feed instead of
-        // content the user has not seen. Wraps back instead of restarting at 1.
-        var cursor = prefs.getInt(key, REFILL_START_PAGE).coerceIn(REFILL_START_PAGE, REFILL_MAX_PAGE)
+        // The two feeds page differently. The web feed uses a page number, and the worker starts
+        // past the first pages on purpose: page 1 is exactly what the home screen shows, and
+        // re-fetching it caches a duplicate of the visible feed. The app feed's `idx` is a
+        // descending cursor (see BiliApi.recommendApp): 0 means "newest", and the next cursor is
+        // the last card's own idx, so there is no page number to clamp or wrap around.
+        val appFeed = source == FeedSource.APP
+        val cursor = if (appFeed) {
+            prefs.getInt(key, 0).coerceAtLeast(0)
+        } else {
+            prefs.getInt(key, REFILL_START_PAGE).coerceIn(REFILL_START_PAGE, REFILL_MAX_PAGE)
+        }
 
-        val page = runCatching {
+        // Only a transport failure means "the feed could not be reached right now". A risk-control
+        // (`-352`) or other API error must not reset the cursor or be read as "no more videos":
+        // that silently emptied the queue and restarted the crawl from page 3 every round.
+        val fetched = try {
             when (source) {
-                FeedSource.PC -> ServiceLocator.api.recommendPc(cursor)
-                FeedSource.APP -> ServiceLocator.api.recommendApp(cursor)
+                FeedSource.PC -> ServiceLocator.api.recommendPc(cursor) to
+                    (if (cursor >= REFILL_MAX_PAGE) REFILL_START_PAGE else cursor + 1)
+                FeedSource.APP -> {
+                    val page = ServiceLocator.api.recommendApp(cursor)
+                    // A null cursor means the response carried no idx; starting over at the
+                    // newest cards beats re-requesting the same window forever.
+                    page.items to (page.nextIdx ?: 0)
+                }
             }
-        }.getOrDefault(emptyList())
+        } catch (e: IOException) {
+            Log.w(TAG, "refill network failure cursor=$cursor", e)
+            return false
+        } catch (e: BiliApiException) {
+            Log.w(TAG, "refill rejected by api ${e.code} cursor=$cursor")
+            return false
+        }
+        val (page, nextCursor) = fetched
 
         if (page.isEmpty()) {
             // Feed exhausted or rate limited: restart from the start page and stop this round.
-            prefs.edit().putInt(key, REFILL_START_PAGE).apply()
+            prefs.edit().putInt(key, if (appFeed) 0 else REFILL_START_PAGE).apply()
             Log.i(TAG, "refill found nothing, cursor reset")
             return false
         }
 
-        prefs.edit().putInt(key, if (cursor >= REFILL_MAX_PAGE) REFILL_START_PAGE else cursor + 1).apply()
+        prefs.edit().putInt(key, nextCursor).apply()
         // A page the worker pulled on its own is still part of the feed the user can scroll to,
         // so it renews retention too.
         CacheRetention.observeFeed(page.map { it.videoKey })

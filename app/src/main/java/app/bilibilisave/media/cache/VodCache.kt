@@ -74,8 +74,17 @@ object VodCache {
             initialized = true
         }
         // A cache that was filled under a larger quota must shrink when the app restarts with a
-        // smaller one; nothing else triggers the evictor until the next write.
-        evictor.trim(cache)
+        // smaller one; nothing else triggers the evictor until the next write. Shrinking can walk
+        // the whole cache and this runs from Application.onCreate, so it must not hold the main
+        // thread — the first prefetch write would otherwise land behind a multi-second delete
+        // sweep and the launcher would show a blank frame.
+        Thread(
+            {
+                runCatching { evictor.trim(cache) }
+                    .onFailure { Log.w(TAG, "startup trim failed: ${it.message}") }
+            },
+            "vod-cache-trim",
+        ).start()
     }
 
     /**
@@ -259,8 +268,10 @@ object VodCache {
             .setUri(url)
             .setKey(key)
             .build()
-        dataSource.open(spec)
+        // `open` inside the try: it can throw (HTTP error, cancellation) and then the source was
+        // never released. The close below is a no-op on an unopened source.
         try {
+            dataSource.open(spec)
             val buffer = ByteArray(64 * 1024)
             while (true) {
                 val read = dataSource.read(buffer, 0, buffer.size)
@@ -329,13 +340,14 @@ object VodCache {
         var removedKeys = 0
         var freed = 0L
 
-        // 1. Metadata whose bytes are gone (evicted, or removed behind our back).
+        // 1. Metadata whose bytes are incomplete (evicted, or an aborted download that left only
+        //    one of the two tracks behind). "Both tracks present" is the same test the player uses
+        //    to decide whether the video can be opened offline; a half-cached entry would sit in
+        //    the cache page as an unplayable row.
         //    The sidecars go with the entry, otherwise danmaku/comment files outlive the video
         //    forever — their directories have no other owner-based cleanup.
         for (meta in CachedMetaStore.all()) {
-            val videoBytes = cachedBytes(meta.videoKey)
-            val audioBytes = meta.audioKey?.let { cachedBytes(it) } ?: 0L
-            if (videoBytes == 0L && audioBytes == 0L) {
+            if (!isFullyCached(meta)) {
                 forgetEntry(meta)
                 removedEntries++
             }

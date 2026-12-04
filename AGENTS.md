@@ -26,8 +26,11 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
   PowerShell 拆开，必须用 `--package_file`。
 - `gradle.properties` 里有 `android.builtInKotlin=false` / `android.newDsl=false`，
   AGP 9 会警告过期，**不要"顺手升级"**，会直接把构建搞崩。
-- 真机验证优先：`adb shell input motionevent DOWN/MOVE/UP` 能精确复现下拉手势中间态，
-  `adb shell uiautomator dump` 能拿到 Compose 节点的真实 bounds（点击坐标靠猜会连错三次）。
+- **agent 的交付标准 = 构建通过 + `adb install -r` 成功，不做冒烟测试**：不启动 App、不
+  `uiautomator dump`、不 `adb shell input` 点按验证，也不在 todo/汇报里安排"冒烟"步骤。
+  验收由作者本人在真机上完成；只有用户明确要求时才做交互验证。
+- 排障时可以按需读 `adb logcat` / `dumpsys`；`uiautomator dump` 拿 Compose 节点 bounds
+  只在用户要求定位某个控件时用。
 
 ## 架构
 
@@ -39,7 +42,7 @@ data/         BiliApi（所有 REST 调用）、AccountStore
 media/cache/  VodCache（SimpleCache 单例）、Prefetch*、DanmakuStore、CommentStore、
               AvatarStore、WatchHistory、PlaybackGuard、CacheSettings
 di/           ServiceLocator（手工单例，没有 Koin）
-ui/           feed / player / cache / history / login / space / settings
+ui/           feed / player / cache / download / history / login / space / settings
 ```
 
 导航是 `ui/App.kt` 里一个手写的回退栈（`sealed interface Screen`），没有用 navigation-compose。
@@ -55,25 +58,36 @@ ui/           feed / player / cache / history / login / space / settings
    `VodCache.updateQuota()` 立即生效，不需要重启（旧实现在 `SimpleCache` 构造时固定）。
 5. **只有预取写缓存**：播放用 `CacheDataSource` 但不挂 `CacheDataSink`。每一条
    `CachedMeta` 都是"两条轨道整条下载完成"之后才写的，所以缓存页里没有不可播放的条目。
+   `VodCache.isFullyCached` 同时是缓存页列表的过滤条件与 `reconcile()` 的清理判据——只剩
+   单条轨道的半成品会被连元数据一起删掉。下载中/排队中的视频只出现在独立的「下载」页
+   （`ui/download/DownloadScreen`，缓存页顶部入口压栈 `Screen.Downloads` 进入），**不要再往
+   缓存页列表里塞队列行**，否则页面会宣称一些离线打不开的条目。
    想恢复"边播边缓存"必须先解决它产生的无主字节问题。
 6. **下载中的 key 必须保护**：`PrefetchEngine.prefetchOne` 在下载视频/音频前
    `VodCache.protectKey(videoKey)`，写完 meta 后 `releaseKeys`。否则 `reconcile()`/淘汰
    会把正在写的 key 当成无引用数据删掉，视频永远下载不完。
-7. **自洽性靠对账**：`VodCache.reconcile()` 删 0 字节 meta（连带弹幕/评论 sidecar）与
-   无引用 key，启动/Worker/缓存页定时跑；索引 `loadFailed` 时直接跳过，避免把整个缓存清空。
+7. **自洽性靠对账**：`VodCache.reconcile()` 删不完整（缺任一轨道）的 meta（连带弹幕/评论
+   sidecar）与无引用 key，启动/Worker/缓存页定时跑；索引 `loadFailed` 时直接跳过，避免把整个
+   缓存清空。
 8. **索引是 JSON 原子写**：`files/cached_meta.json`（tmp + rename），旧的 SharedPreferences
    key 首次启动迁移后删除；写坏了改名 `cached_meta.corrupt.json` 隔离。
 9. **评论缓存有独立配额**（`commentCacheMb`），和视频配额分开——两者价值密度差两个数量级。
 10. **评论/弹幕缓存是"完整"语义**：楼中楼按页缓存（每次预取 6 个请求预算，后台每次补
     10 个），弹幕最多 20 段（2 小时）。播放页 `readAllReplies` 读全部已缓存页，
     弹幕上限两边（`PrefetchEngine.MAX_SEGMENTS` 与 `PlayerScreen.MAX_DANMAKU_SEGMENTS`）要一起改。
+    **页大小只允许是 20**（`CommentStore.PAGE_SIZE`）：服务端默认 10，两边不一致时预取的 p1 会是
+    半页，而"文件存在即已缓存"的判据会让第 11–20 条永久缺失。判断是否已缓存一律用
+    `CommentStore.hasFullReplies(...)`（按 `min(count, 20)` 比对条数），不要再用 `hasReplies`。
+    **预算没补完的楼进 `ThreadHintStore`**（评论第 2 页起出现的楼、用户点开过的楼），由
+    `backfillComments` 每轮取最旧 4 条、各补 2 页，补完才移除；遇到 `-352`/断网立刻结束本轮，
+    不要 `runCatching{}.getOrNull()` 后接着烧预算。
 11. **首页不喂缓存队列**：`ServiceLocator.observeFeedPage()` 只刷新保留时钟并确保 Worker 在跑，
     不往队列里塞视频；缓存的**内容**永远由 `PrefetchWorker.refill()` 从 `feedSource` 的第 3 页
     起自己翻（`REFILL_START_PAGE = 3`，包到 20 页），所以缓存里不会出现首页那几屏。
 12. **下载速度靠手动拷贝循环**：`VodCache.downloadTrack` 不再用 `CacheWriter`，而是自己
-    `CacheDataSource.read` 循环，每块调用 `DownloadMeter.onBytes`。推荐页右上角和缓存页头部
-    文案的"↓ X MB/s"都来自 `DownloadMeter`（2.5 秒滑窗，静默 2.5 秒归零）；只有视频/音频轨
-    的字节计入，评论/弹幕阶段速度显示 0 但"正在缓存"仍在。
+    `CacheDataSource.read` 循环，每块调用 `DownloadMeter.onBytes`。推荐页右上角、缓存页顶部
+   下载入口和下载页头部的"↓ X MB/s"都来自 `DownloadMeter`（2.5 秒滑窗，静默 2.5 秒归零）；
+    只有视频/音频轨的字节计入，评论/弹幕阶段速度显示 0 但"正在缓存"仍在。
 
 ## 踩过的坑（按踩坑代价排序）
 
@@ -125,9 +139,11 @@ ui/           feed / player / cache / history / login / space / settings
 
 一次预取原本要发 view ×1 + 评论页 ×1 + 楼中楼 ×6 = 8 个请求，Worker 一轮 4 个视频 = 32 个，
 B 站开始掐。表现：约 10% 的视频只有简介没有评论。
-现在预取的楼中楼请求有**总预算**（`MAX_INITIAL_REPLY_REQUESTS = 6`，按"回复数从少到多"
-排序，优先补全小楼），间隔 400ms；剩下的缺口由 `backfillComments` 每轮补
-`MAX_REPLY_BACKFILL = 10` 个请求，跨轮次把热门楼补齐。**加请求前先改预算，不要直接加循环次数。**
+现在预取的楼中楼请求有**总预算**（`MAX_INITIAL_REPLY_REQUESTS = 6`），按"每楼先补第一页"轮转、
+热门楼优先（`cacheThreads`），间隔 400ms；剩下的缺口由 `backfillComments` 每轮补
+`MAX_REPLY_BACKFILL = 10` 个请求（先消费 `ThreadHintStore`，再兜底扫首页楼），跨轮次把热门楼补齐。
+**加请求前先改预算，不要直接加循环次数。** 求预算时不要用 `sortedBy { count }` 升序——那会让
+6 个请求全花在几个一条回复的小楼上，热门楼反而永远缺页。
 
 ### 7. 淘汰器不会清理 `CachedMetaStore`
 

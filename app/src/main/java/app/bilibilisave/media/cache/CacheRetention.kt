@@ -66,8 +66,13 @@ object CacheRetention {
             CachedMetaStore.touch(meta.bvid) {
                 if (it.bvid in seen) {
                     it.copy(lastSeenAt = now, missStreak = 0)
-                } else {
+                } else if (it.lastSeenAt > 0L) {
+                    // Only entries that were actually shown at some point can "slide off" the
+                    // feed. A prefetch from page 7 was never on it — counting those misses
+                    // deleted every deep-page download after three home refreshes.
                     it.copy(missStreak = it.missStreak + 1)
+                } else {
+                    it
                 }
             }
         }
@@ -131,6 +136,9 @@ object CacheRetention {
         for ((meta, value) in candidates) {
             if (count <= MIN_KEEP) break
             if (value > 0 || meta.missStreak < MISS_LIMIT) continue
+            // A row with no `lastSeenAt` was never shown on the feed (or is legacy data); it must
+            // not be reaped by the "slid off the feed" rule.
+            if (meta.lastSeenAt <= 0L) continue
             if (now - meta.lastSeenAt < STALE_AFTER_MS) continue
             drop(meta)
         }

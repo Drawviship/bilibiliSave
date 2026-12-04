@@ -20,6 +20,7 @@ import app.bilibilisave.core.model.VideoDetail
 import app.bilibilisave.media.cache.CacheRetention
 import app.bilibilisave.media.cache.CommentStore
 import app.bilibilisave.media.cache.PlaybackGuard
+import app.bilibilisave.media.cache.ThreadHintStore
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -89,6 +90,7 @@ import app.bilibilisave.core.model.FeedItem
 import app.bilibilisave.core.model.PlayInfo
 import app.bilibilisave.core.model.formatCount
 import app.bilibilisave.di.ServiceLocator
+import app.bilibilisave.media.cache.CachedMeta
 import app.bilibilisave.media.cache.CachedMetaStore
 import app.bilibilisave.media.cache.DanmakuStore
 import app.bilibilisave.media.cache.VodCache
@@ -109,9 +111,6 @@ private const val PROGRESS_SAVE_INTERVAL_MS = 5000L
 /** How often the on-screen clock refreshes. */
 private const val UI_TICK_MS = 400L
 
-/** 400ms ticks: 20 of them is ~8s of a player that has data to fetch and cannot get it. */
-private const val STUCK_TICKS = 20
-
 /** Playback speed while the video area is long-pressed, matching the official app. */
 private const val BOOST_SPEED = 3f
 
@@ -119,9 +118,6 @@ private const val BOOST_SPEED = 3f
 private const val RESUME_MIN_MS = 5000L
 
 private const val MAX_DANMAKU_SEGMENTS = 20
-
-/** Reply page size used when completing a thread from the player. */
-private const val REPLIES_PER_PAGE = 20
 
 /** Pages the player fetches on its own; the worker fills the rest from the background. */
 private const val MAX_UI_REPLY_PAGES = 3
@@ -171,15 +167,16 @@ fun PlayerScreen(
     var pendingDelete by remember { mutableStateOf(false) }
     var deleteDone by remember { mutableStateOf(false) }
 
-    // True aspect ratio of the video (width / height). Drives the player container shape and
-    // whether "fullscreen" means "rotate to landscape" or "fill the screen upright".
-    var videoAspect by remember { mutableFloatStateOf(16f / 9f) }
+    // True aspect ratio of the video (width / height), or null until the manifest/detail tells
+    // us. It drives the player container shape and whether "fullscreen" means "rotate to
+    // landscape" or "fill the screen upright"; guessing 16:9 up front made vertical uploads flip
+    // to landscape and back once the real ratio arrived.
+    var videoAspect by remember { mutableStateOf<Float?>(null) }
     // Usually `video.cid`, but feed entries coming from an uploader space have none and it is
     // resolved from the view payload on first load.
     var resolvedCid by remember(video.videoKey) { mutableLongStateOf(video.cid) }
-    val isVerticalVideo = videoAspect < 1f
+    val isVerticalVideo = videoAspect?.let { it < 1f } == true
     var isBuffering by remember { mutableStateOf(false) }
-    val bufferingTicks = remember { intArrayOf(0) }
     // True while a long-press is holding playback at 3x.
     var boosting by remember { mutableStateOf(false) }
 
@@ -243,6 +240,23 @@ fun PlayerScreen(
         val previousLightStatusBars = controller?.isAppearanceLightStatusBars
         controller?.isAppearanceLightStatusBars = false
         onDispose {
+            // Leaving the screen must not lose the playhead. Pushing an uploader space on top of the
+            // player disposes this composable and rebuilds it on return; without a flush here the
+            // rebuilt player resumes from the last 5s progress tick, or from zero when the user
+            // leaves within five seconds.
+            val duration = exoPlayer.duration
+            val position = exoPlayer.currentPosition
+            if (duration > 0 && position > 0) {
+                WatchHistory.markWatched(
+                    bvid = videoKey,
+                    progressMs = position,
+                    durationMs = duration,
+                    title = video.title,
+                    cover = video.cover,
+                    upName = video.owner?.name,
+                    cid = resolvedCid,
+                )
+            }
             activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             if (previousLightStatusBars != null) {
                 controller.isAppearanceLightStatusBars = previousLightStatusBars
@@ -263,11 +277,17 @@ fun PlayerScreen(
         // A vertical upload stays vertical: rotating it to landscape only adds black bars on
         // both sides and shrinks the picture. "Fullscreen" for those means filling the screen
         // upright, which the layout already does.
-        activity?.requestedOrientation = when {
+        //
+        // While the ratio is still unknown nothing is requested at all. Requesting landscape
+        // first thing and correcting to portrait when the detail arrived is what made the
+        // player visibly flip; leaving the orientation alone from the start has no such jolt.
+        val requested = when {
             !isFullscreen -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            videoAspect == null -> null
             isVerticalVideo -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
+        if (requested != null) activity?.requestedOrientation = requested
         val controller = activity?.let {
             WindowCompat.getInsetsController(it.window, it.window.decorView)
         }
@@ -315,7 +335,7 @@ fun PlayerScreen(
         val canPlayLocal = cachedMeta != null && qn == 127 &&
             withContext(Dispatchers.IO) { VodCache.isFullyCached(cachedMeta) }
         if (cachedMeta != null && canPlayLocal) {
-            val localSource = VodCache.buildMediaSourceFromMeta(cachedMeta, ServiceLocator.httpClient)
+            val localSource = VodCache.buildMediaSourceFromMeta(cachedMeta, ServiceLocator.mediaClient)
             if (localSource != null) {
                 exoPlayer.setMediaSource(localSource)
                 exoPlayer.prepare()
@@ -324,11 +344,24 @@ fun PlayerScreen(
                 exoPlayer.setPlaybackSpeed(speed)
                 exoPlayer.playWhenReady = autoPlay
                 playingFromCache = true
+                // The cache holds exactly one rendition. Showing the previously selected quality
+                // (or an empty label) would claim a stream that is not playing, so the controls
+                // are given the cached rendition's real label instead.
+                qualities = listOf(cachedQualityLabel(cachedMeta))
+                qualityIds = emptyList()
+                selectedQualityIndex = 0
+                currentPlayInfo = null
                 isLoading = false
                 WatchHistory.markWatched(
                     videoKey,
                     progressMs = 0,
-                    durationMs = video.durationSeconds * 1000,
+                    durationMs = (exoPlayer.duration.takeIf { it > 0 })
+                        ?: cachedMeta.duration * 1000,
+                    title = video.title,
+                    cover = video.cover,
+                    upName = video.owner?.name,
+                    cid = cachedMeta.cid,
+                    opened = true,
                 )
                 return
             }
@@ -344,7 +377,7 @@ fun PlayerScreen(
 
                 val source = VodCache.buildMediaSource(
                     info = info,
-                    client = ServiceLocator.httpClient,
+                    client = ServiceLocator.mediaClient,
                     bvid = videoKey,
                     cid = cid,
                 )
@@ -359,14 +392,28 @@ fun PlayerScreen(
                     exoPlayer.playWhenReady = autoPlay
                 }
                 isLoading = false
-                WatchHistory.markWatched(videoKey, progressMs = 0, durationMs = video.durationSeconds * 1000)
+                WatchHistory.markWatched(
+                    videoKey,
+                    progressMs = 0,
+                    // `timelength` is authoritative; the feed snapshot is 0 for uploader-space
+                    // entries, which used to leave the history record with duration 0 and therefore
+                    // "already completed" from the very first second.
+                    durationMs = info.timelength.takeIf { it > 0 }
+                        ?: (video.durationSeconds * 1000).takeIf { it > 0 }
+                        ?: 0L,
+                    title = video.title,
+                    cover = video.cover,
+                    upName = video.owner?.name,
+                    cid = cid,
+                    opened = true,
+                )
             }
             .onFailure { error ->
                 // Offline / API failure: fall back to persisted metadata. A complete cache hit
                 // never touches the network, which is what makes airplane-mode playback work.
                 val meta = CachedMetaStore.get(videoKey)
                 val cachedSource = meta?.let {
-                    VodCache.buildMediaSourceFromMeta(it, ServiceLocator.httpClient)
+                    VodCache.buildMediaSourceFromMeta(it, ServiceLocator.mediaClient)
                 }
                 if (cachedSource != null) {
                     exoPlayer.setMediaSource(cachedSource)
@@ -377,6 +424,23 @@ fun PlayerScreen(
                     exoPlayer.setPlaybackSpeed(speed)
                     exoPlayer.playWhenReady = autoPlay
                     playingFromCache = true
+                    // The manifest we asked for failed, and the cache only has one rendition.
+                    // Keeping the old quality list would label the playing stream with whatever
+                    // the menu last showed (often a lower quality than the cached copy).
+                    qualities = listOf(cachedQualityLabel(meta))
+                    qualityIds = emptyList()
+                    selectedQualityIndex = 0
+                    currentPlayInfo = null
+                    WatchHistory.markWatched(
+                        videoKey,
+                        progressMs = 0,
+                        durationMs = meta.duration * 1000,
+                        title = video.title,
+                        cover = video.cover,
+                        upName = video.owner?.name,
+                        cid = meta.cid,
+                        opened = true,
+                    )
                 } else {
                     errorText = if (!ServiceLocator.isOnline(context)) {
                         "当前没有网络，而这个视频没有缓存"
@@ -479,6 +543,9 @@ fun PlayerScreen(
                 commentPage = next
                 withContext(Dispatchers.IO) {
                     CommentStore.writePage(videoKey, next, feed.total, feed.comments)
+                    // Threads that show up on page 2+ are never in the first page's prefetch
+                    // budget; remember them so the background worker completes their replies.
+                    ThreadHintStore.add(videoKey, commentOid, feed.comments)
                 }
             }
             commentsLoadingMore = false
@@ -502,7 +569,10 @@ fun PlayerScreen(
             }
             if (cached.isNotEmpty() && expandedThread == comment.rpid) threadReplies = cached
             val feed = runCatching {
-                ServiceLocator.api.commentReplies(commentOid, comment.rpid)
+                // Same page size as the prefetcher: asking for the default 10 stored a half page
+                // as page 1, and the "加载更多" path (ps=20, pn=2) then started at reply 21 —
+                // replies 11-20 were never fetched by anyone.
+                ServiceLocator.api.commentReplies(commentOid, comment.rpid, pageSize = CommentStore.PAGE_SIZE)
             }.getOrNull()
             if (feed != null) {
                 val merged = LinkedHashMap<Long, Comment>()
@@ -511,6 +581,9 @@ fun PlayerScreen(
                 if (expandedThread == comment.rpid) threadReplies = merged.values.toList()
                 withContext(Dispatchers.IO) {
                     CommentStore.writeReplies(videoKey, comment.rpid, 1, feed.total, feed.comments)
+                    // Opening a thread is a strong signal it matters: queue it for the worker so
+                    // the remaining pages are filled even if the user leaves before they finish.
+                    ThreadHintStore.add(videoKey, commentOid, listOf(comment.copy(count = feed.total)))
                 }
             }
             threadLoading = false
@@ -518,18 +591,27 @@ fun PlayerScreen(
             // Quietly complete the remaining pages so the next open (often offline) is whole.
             // Only with a network: offline each request would sit out its full timeout for nothing.
             if (!ServiceLocator.isOnline()) return@launch
-            val pages = ((comment.count + REPLIES_PER_PAGE - 1) / REPLIES_PER_PAGE)
+            val pages = ((comment.count + CommentStore.PAGE_SIZE - 1) / CommentStore.PAGE_SIZE)
                 .coerceIn(1, MAX_UI_REPLY_PAGES)
             for (page in 2..pages) {
                 val cachedPage = withContext(Dispatchers.IO) {
-                    CommentStore.hasReplies(videoKey, comment.rpid, page)
+                    // A half page (stored with the old default ps=10) must be refetched, not
+                    // treated as complete, or replies 11-20 stay missing forever.
+                    CommentStore.hasFullReplies(
+                        videoKey,
+                        comment.rpid,
+                        page,
+                        comment.count,
+                        CommentStore.PAGE_SIZE,
+                    )
                 }
                 if (cachedPage) continue
                 val more = runCatching {
-                    ServiceLocator.api.commentReplies(commentOid, comment.rpid, page, REPLIES_PER_PAGE)
+                    ServiceLocator.api.commentReplies(commentOid, comment.rpid, page, CommentStore.PAGE_SIZE)
                 }.getOrNull() ?: break
                 withContext(Dispatchers.IO) {
                     CommentStore.writeReplies(videoKey, comment.rpid, page, more.total, more.comments)
+                    ThreadHintStore.add(videoKey, commentOid, listOf(comment.copy(count = more.total)))
                 }
                 if (more.comments.isEmpty()) break
             }
@@ -586,6 +668,7 @@ fun PlayerScreen(
             commentError = null
             withContext(Dispatchers.IO) {
                 CommentStore.writePage(videoKey, 1, feed.total, feed.comments)
+                ThreadHintStore.add(videoKey, oid, feed.comments)
             }
         } else if (comments.isEmpty()) {
             commentError = "评论加载失败，检查网络后重试"
@@ -604,15 +687,6 @@ fun PlayerScreen(
             }
             isPlaying = exoPlayer.isPlaying
             isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING
-            // A buffering player with no data is the only symptom of "Wi-Fi dropped while
-            // watching": no request is in flight, so nothing fails and nothing would notice.
-            // After ~8s stuck, treat it as an outage and start probing.
-            if (isBuffering) {
-                bufferingTicks[0]++
-                if (bufferingTicks[0] == STUCK_TICKS) NetworkMonitor.reportFailure()
-            } else {
-                bufferingTicks[0] = 0
-            }
         }
     }
 
@@ -746,10 +820,10 @@ fun PlayerScreen(
             // the panes below still fit. Horizontal uploads stay on 16:9.
             val fullHeight = when {
                 fullscreenActive -> maxHeight
-                isVerticalVideo -> (maxWidth / videoAspect).coerceAtMost(maxHeight * 0.62f)
-                else -> maxWidth / (16f / 9f)
+                isVerticalVideo -> (maxWidth / (videoAspect ?: DEFAULT_ASPECT)).coerceAtMost(maxHeight * 0.62f)
+                else -> maxWidth / DEFAULT_ASPECT
             }
-            val compactHeight = (maxWidth / (16f / 9f)).coerceAtMost(maxHeight * 0.62f)
+            val compactHeight = (maxWidth / DEFAULT_ASPECT).coerceAtMost(maxHeight * 0.62f)
             val stageHeight = if (!fullscreenActive && isVerticalVideo) {
                 lerp(fullHeight, compactHeight, stageCollapse)
             } else {
@@ -773,6 +847,9 @@ fun PlayerScreen(
                 items = danmakuItems,
                 positionProvider = { exoPlayer.currentPosition },
                 enabled = danmakuEnabled,
+                // Paused/buffering: the overlay stops redrawing every frame. It used to keep the
+                // canvas spinning at the display refresh rate with a frozen picture.
+                isPlaying = isPlaying,
                 topInsetPx = 0f,
             )
 
@@ -806,26 +883,43 @@ fun PlayerScreen(
                     .pointerInput(videoKey) {
                         var mode = GestureMode.NONE
                         var accumulatedX = 0f
+                        var pendingX = 0f
+                        var pendingY = 0f
                         var seekStartMs = 0L
                         var dragStartX = 0f
+                        // A gesture decides what it is only after it moved past twice the touch
+                        // slop. Locking on the first move meant a one-pixel horizontal jitter while
+                        // adjusting volume switched the gesture to seek and jumped the video.
+                        val slop = viewConfiguration.touchSlop * 2f
                         detectDragGestures(
                             onDragStart = { offset ->
                                 mode = GestureMode.NONE
                                 accumulatedX = 0f
+                                pendingX = 0f
+                                pendingY = 0f
                                 seekStartMs = exoPlayer.currentPosition
                                 dragStartX = offset.x
                             },
                             onDrag = { change, dragAmount ->
                                 change.consume()
                                 if (mode == GestureMode.NONE) {
-                                    mode = if (abs(dragAmount.x) > abs(dragAmount.y)) {
-                                        GestureMode.SEEK
-                                    } else if (dragStartX < size.width / 2f) {
-                                        GestureMode.BRIGHTNESS
-                                    } else {
-                                        GestureMode.VOLUME
+                                    pendingX += dragAmount.x
+                                    pendingY += dragAmount.y
+                                    if (abs(pendingX) <= slop && abs(pendingY) <= slop) {
+                                        return@detectDragGestures
+                                    }
+                                    mode = when {
+                                        // Horizontal must be clearly dominant, not merely larger:
+                                        // a diagonal drag is almost always volume/brightness.
+                                        abs(pendingX) > abs(pendingY) * 2f -> GestureMode.SEEK
+                                        dragStartX < size.width / 2f -> GestureMode.BRIGHTNESS
+                                        else -> GestureMode.VOLUME
                                     }
                                     controlsVisible = true
+                                    // The pre-slop movement is deliberately not applied: at most a
+                                    // few dp, and applying it makes brightness/volume jump on a tap
+                                    // that barely moved.
+                                    if (mode != GestureMode.SEEK) return@detectDragGestures
                                 }
                                 when (mode) {
                                     GestureMode.SEEK -> {
@@ -1030,6 +1124,26 @@ fun PlayerScreen(
 }
 
 private enum class GestureMode { NONE, SEEK, BRIGHTNESS, VOLUME }
+
+/** Layout fallback used until the real aspect ratio is known. */
+private val DEFAULT_ASPECT = 16f / 9f
+
+/**
+ * Label for the one rendition a cached video holds.
+ *
+ * The cache stores a single quality (whatever the prefetcher downloaded), so after falling back to
+ * it the controls must say what is actually playing instead of keeping the quality the menu was
+ * on before the network attempt failed.
+ */
+private fun cachedQualityLabel(meta: CachedMeta): String = when {
+    meta.height >= 2160 -> "4K（已缓存）"
+    meta.height >= 1440 -> "2K（已缓存）"
+    meta.height >= 1080 -> "1080P（已缓存）"
+    meta.height >= 720 -> "720P（已缓存）"
+    meta.height >= 480 -> "480P（已缓存）"
+    meta.height > 0 -> "${meta.height}P（已缓存）"
+    else -> "已缓存"
+}
 
 /**
  * Resume position for a fresh playback: the saved progress, but only when it is meaningfully

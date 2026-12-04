@@ -25,9 +25,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -51,6 +53,7 @@ import app.bilibilisave.ui.formatBytes
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -67,9 +70,20 @@ fun SettingsScreen(onOpenLogin: () -> Unit = {}) {
     var deleteAfterWatch by remember { mutableStateOf(settings.deleteAfterWatch) }
     var feedSource by remember { mutableStateOf(settings.feedSource) }
     var refreshTick by remember { mutableIntStateOf(0) }
+    // Disk stats are read once per tick, off the main thread. They used to be computed inline
+    // during composition: every recomposition (a switch, a chip, the account card) walked the
+    // danmaku and comment directories with `length()` on each file.
+    var usedBytes by remember { mutableLongStateOf(-1L) }
+    var danmakuBytes by remember { mutableLongStateOf(0L) }
+    var commentBytes by remember { mutableLongStateOf(0L) }
 
-    @Suppress("UNUSED_EXPRESSION")
-    refreshTick
+    LaunchedEffect(refreshTick) {
+        withContext(Dispatchers.IO) {
+            usedBytes = app.bilibilisave.media.cache.VodCache.sizeBytes()
+            danmakuBytes = app.bilibilisave.media.cache.DanmakuStore.totalBytes()
+            commentBytes = app.bilibilisave.media.cache.CommentStore.totalBytes()
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -198,8 +212,9 @@ fun SettingsScreen(onOpenLogin: () -> Unit = {}) {
             )
 
             Text(
-                text = "当前实际占用：${formatBytes(app.bilibilisave.media.cache.VodCache.sizeBytes())}" +
-                    "（弹幕 ${formatBytes(app.bilibilisave.media.cache.DanmakuStore.totalBytes())}）",
+                text = "当前实际占用：" +
+                    (if (usedBytes < 0) "…" else formatBytes(usedBytes)) +
+                    "（弹幕 ${formatBytes(danmakuBytes)}）",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontSize = 12.sp,
                 modifier = Modifier.padding(top = 8.dp),
@@ -216,13 +231,17 @@ fun SettingsScreen(onOpenLogin: () -> Unit = {}) {
                     commentMb = CacheSettings.COMMENT_MB_OPTIONS[index]
                     settings.commentCacheMb = commentMb
                     app.bilibilisave.media.cache.CommentStore.quotaBytes = settings.commentCacheBytes
-                    refreshTick++
+                    // Shrinking the budget must free space now, not on the next cached video.
+                    scope.launch(Dispatchers.IO) {
+                        app.bilibilisave.media.cache.CommentStore.trimToQuotaNow()
+                        refreshTick++
+                    }
                 },
             )
 
             Text(
                 text = "评论缓存占用：" +
-                    formatBytes(app.bilibilisave.media.cache.CommentStore.totalBytes()),
+                    (if (commentBytes < 0) "…" else formatBytes(commentBytes)),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontSize = 12.sp,
                 modifier = Modifier.padding(top = 4.dp),
@@ -254,6 +273,7 @@ fun SettingsScreen(onOpenLogin: () -> Unit = {}) {
             SectionTitle("关于")
 
             InfoRow("版本", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+            InfoRow("构建", BuildConfig.BUILD_STAMP)
             InfoRow("用途", "个人自用，不公开分发")
             InfoRow("播放内核", "media3 / ExoPlayer")
             InfoRow("缓存方式", "SimpleCache + LRU（只存字节，URL 不持久化）")

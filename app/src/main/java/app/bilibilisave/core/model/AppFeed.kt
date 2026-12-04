@@ -22,6 +22,21 @@ data class AppFeedData(
     val items: List<AppCard> = emptyList(),
 )
 
+/**
+ * One page of the app feed plus the cursor for the next one.
+ *
+ * `idx` is not a page number. The server treats it as an *exclusive upper bound* and answers with
+ * the ten cards just below it (`idx-1` … `idx-10`); `idx <= 0` means "the newest cards". So the
+ * next request has to send the last card's own `idx` — sending `idx + 1` re-requests a window that
+ * starts at the beginning of the feed.
+ */
+@Serializable
+data class AppFeedPage(
+    val items: List<FeedItem> = emptyList(),
+    /** `null` when the page carried no `idx` at all; the caller then keeps its cursor. */
+    val nextIdx: Int? = null,
+)
+
 @Serializable
 data class AppCard(
     @SerialName("card_type") val cardType: String? = null,
@@ -34,6 +49,8 @@ data class AppCard(
     val args: AppCardArgs? = null,
     @Serializable(with = FlexibleLongSerializer::class)
     val duration: Long = 0,
+    /** The card's position in the feed; the cursor of the next page is the last card's value. */
+    val idx: Long? = null,
 ) {
     val isVideo: Boolean get() = cardGoto == "av" || goto == "av"
 

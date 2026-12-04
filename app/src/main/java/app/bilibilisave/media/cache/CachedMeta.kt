@@ -96,6 +96,9 @@ object CachedMetaStore {
     }
     private val writeScheduled = AtomicBoolean(false)
 
+    /** Set by every mutation; cleared by the writer once its snapshot is on disk. */
+    private val dirty = AtomicBoolean(false)
+
     @Synchronized
     fun init(context: Context) {
         if (file != null) return
@@ -160,12 +163,26 @@ object CachedMetaStore {
         }
     }
 
-    /** Renames an unreadable index so nothing overwrites it before the user can salvage it. */
-    private fun quarantine(target: File) {
-        runCatching {
+    /**
+     * Renames an unreadable index so nothing overwrites it before the user can salvage it.
+     *
+     * The rename alone used to leave the cache without an index file. On the next launch
+     * [init] then saw "no file" (not "corrupt file"), the in-memory map was empty, and
+     * [VodCache.reconcile]'s missing-file guard refused to reclaim the orphaned bytes forever —
+     * they were unreachable but still counted against the quota. An empty index written here
+     * records the truth ("we know what is cached: nothing") so the next reconcile may clean up.
+     */
+    private fun quarantine(target: File): Boolean {
+        val moved = runCatching {
             val broken = File(target.parentFile, "cached_meta.corrupt.json")
             target.renameTo(broken)
+        }.getOrDefault(false)
+        if (moved) {
+            filePresent = true
+            persistNow()
+            Log.w(TAG, "corrupt index moved aside; installed an empty index")
         }
+        return moved
     }
 
     fun save(meta: CachedMeta) {
@@ -214,14 +231,25 @@ object CachedMetaStore {
      *
      * The worker prefetches several videos per run and each finish saves a row; without
      * coalescing that is one full-file rewrite (hundreds of KB) per video, all serialized.
+     *
+     * Coalescing alone used to lose the last mutation: a save arriving while the writer was
+     * already inside [persistNow] saw `writeScheduled == true` and returned, so the snapshot
+     * being written never contained it. The dirty flag makes the writer loop until no mutation
+     * has arrived during the previous write.
      */
     private fun scheduleWrite() {
+        dirty.set(true)
         if (!writeScheduled.compareAndSet(false, true)) return
         writer.execute {
             try {
-                persistNow()
+                while (dirty.compareAndSet(true, false)) {
+                    persistNow()
+                }
             } finally {
                 writeScheduled.set(false)
+                // A mutation can land between the last read of `dirty` and the flag reset
+                // above; its CAS in `scheduleWrite` saw `true`, so re-arm the writer here.
+                if (dirty.get()) scheduleWrite()
             }
         }
     }

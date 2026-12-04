@@ -7,10 +7,12 @@ import app.bilibilisave.core.model.FeedSource
 import app.bilibilisave.core.model.Owner
 import app.bilibilisave.core.net.BiliApiException
 import app.bilibilisave.core.net.NetworkMonitor
+import app.bilibilisave.data.AccountStore
 import app.bilibilisave.di.ServiceLocator
 import app.bilibilisave.media.cache.CachedMeta
 import app.bilibilisave.media.cache.CachedMetaStore
 import app.bilibilisave.media.cache.DislikeStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.debounce
@@ -44,9 +46,9 @@ class FeedViewModel : ViewModel() {
     private val _state = MutableStateFlow(FeedUiState())
     val state: StateFlow<FeedUiState> = _state.asStateFlow()
 
-    /** Web feed uses `fresh_idx`; the app feed uses an `idx` cursor. They advance separately. */
+    /** Web feed uses `fresh_idx` (page, starts at 1); the app feed's `idx` starts at 0 = latest. */
     private var pcCursor = 1
-    private var appCursor = 1
+    private var appCursor = 0
 
     private var activeSource: FeedSource = ServiceLocator.settings.feedSource
     private var job: Job? = null
@@ -69,6 +71,20 @@ class FeedViewModel : ViewModel() {
                     // so every online blip re-ran a refresh.
                     refresh()
                 }
+            }
+        }
+        // Signing in or out changes what the recommendation endpoint returns. The settings
+        // screen had no channel back to this ViewModel: it bumped its own tick, the feed kept
+        // showing the previous account's list until the tab was recreated.
+        viewModelScope.launch {
+            var lastMid = AccountStore.account.value.mid
+            AccountStore.account.drop(1).collect { account ->
+                if (account.mid == lastMid) return@collect
+                lastMid = account.mid
+                pcCursor = 1
+                appCursor = 0
+                _state.update { it.copy(items = emptyList(), endReached = false) }
+                refresh()
             }
         }
     }
@@ -101,14 +117,17 @@ class FeedViewModel : ViewModel() {
         if (current == activeSource) return
         activeSource = current
         pcCursor = 1
-        appCursor = 1
+        appCursor = 0
         _state.update { it.copy(items = emptyList(), source = current, endReached = false) }
         refresh()
     }
 
     fun refresh() {
         // Offline: don't start a request that will sit in the call timeout, just show the cache.
+        // A manual pull still asks for a re-check: the async probe flips `online` when it really
+        // works, and the collector above then reloads on its own.
         if (!NetworkMonitor.online.value) {
+            NetworkMonitor.recheck()
             switchToOffline()
             return
         }
@@ -121,15 +140,15 @@ class FeedViewModel : ViewModel() {
                 source = activeSource,
             )
         }
-        if (activeSource == FeedSource.PC) pcCursor = 1 else appCursor = 1
+        if (activeSource == FeedSource.PC) pcCursor = 1 else appCursor = 0
         job = viewModelScope.launch {
             runCatching {
                 api.ensureAuth()
                 loadPage()
-            }.onSuccess { items ->
-                val visible = items.filterNot { DislikeStore.isBlocked(it.videoKey, it.owner?.mid) }
-                // PC keeps a monotonically increasing cursor; app feed expects the last item's idx.
-                advanceCursor(items, visible)
+            }.onSuccess { page ->
+                val visible = page.items.filterNot { DislikeStore.isBlocked(it.videoKey, it.owner?.mid) }
+                // Cursor ownership: web feed = page number, app feed = last card's `idx`.
+                advanceCursor(page.nextCursor)
                 _state.update {
                     it.copy(
                         items = visible,
@@ -142,16 +161,23 @@ class FeedViewModel : ViewModel() {
                 }
                 ServiceLocator.observeFeedPage(visible)
             }.onFailure { error ->
+                // A superseded refresh (job.cancel()) must not touch the UI: the newer job owns
+                // it, and writing here replaced the fresh list with the offline one.
+                if (error is CancellationException) throw error
                 val cached = CachedMetaStore.all().map { it.toFeedItem() }
+                val online = NetworkMonitor.online.value
                 _state.update {
                     it.copy(
                         isLoading = false,
                         isRefreshing = false,
                         items = if (cached.isNotEmpty()) cached else it.items,
-                        error = if (cached.isNotEmpty()) {
-                            "离线模式：显示已缓存的 ${cached.size} 条内容"
-                        } else {
-                            error.toUserMessage()
+                        // The cached list is a fallback, not a diagnosis. Reporting every failure
+                        // as "离线模式" hid real API errors (-352, -101) behind a network story,
+                        // so the user had no way to know retrying would not help.
+                        error = when {
+                            cached.isEmpty() -> error.toUserMessage()
+                            online -> "刷新失败：${error.toUserMessage()}（显示已缓存的 ${cached.size} 条）"
+                            else -> "离线模式：显示已缓存的 ${cached.size} 条内容"
                         },
                         endReached = cached.isNotEmpty(),
                     )
@@ -167,9 +193,9 @@ class FeedViewModel : ViewModel() {
         _state.update { it.copy(isLoadingMore = true, error = null) }
         viewModelScope.launch {
             runCatching { loadPage() }
-                .onSuccess { page ->
-                    val visible = page.filterNot { DislikeStore.isBlocked(it.videoKey, it.owner?.mid) }
-                    advanceCursor(page, visible)
+                .onSuccess { loaded ->
+                    val visible = loaded.items.filterNot { DislikeStore.isBlocked(it.videoKey, it.owner?.mid) }
+                    advanceCursor(loaded.nextCursor)
                     _state.update {
                         val merged = it.items + visible.filterNot { item ->
                             it.items.any { existing -> existing.videoKey == item.videoKey }
@@ -183,21 +209,29 @@ class FeedViewModel : ViewModel() {
                     ServiceLocator.observeFeedPage(visible)
                 }
                 .onFailure { error ->
+                    if (error is CancellationException) throw error
                     _state.update { it.copy(isLoadingMore = false, error = error.toUserMessage()) }
                 }
         }
     }
 
-    private suspend fun loadPage(): List<FeedItem> = when (activeSource) {
-        FeedSource.PC -> api.recommendPc(pcCursor)
-        FeedSource.APP -> api.recommendApp(appCursor)
+    private suspend fun loadPage(): LoadedPage = when (activeSource) {
+        FeedSource.PC -> LoadedPage(api.recommendPc(pcCursor), pcCursor + 1)
+        FeedSource.APP -> {
+            val page = api.recommendApp(appCursor)
+            // `null` means the response carried no `idx` at all; keeping the current cursor stops
+            // the next request from silently restarting at the newest cards.
+            LoadedPage(page.items, page.nextIdx ?: appCursor)
+        }
     }
 
-    private fun advanceCursor(raw: List<FeedItem>, visible: List<FeedItem>) {
-        if (raw.isEmpty()) return
+    /** One page plus the cursor that follows it (see [BiliApi.recommendApp] for the app feed). */
+    private data class LoadedPage(val items: List<FeedItem>, val nextCursor: Int)
+
+    private fun advanceCursor(next: Int) {
         when (activeSource) {
-            FeedSource.PC -> pcCursor += 1
-            FeedSource.APP -> appCursor += 1
+            FeedSource.PC -> pcCursor = next
+            FeedSource.APP -> appCursor = next
         }
     }
 
@@ -231,7 +265,14 @@ class FeedViewModel : ViewModel() {
         DislikeStore.blockVideo(item.videoKey)
         if (mid > 0) DislikeStore.blockUploader(mid)
         _state.update { state ->
-            state.copy(items = state.items.filterNot { it.owner?.mid == mid })
+            // An item without an uploader (the offline list is built from `CachedMeta`, which has
+            // no mid) used to compare `0 == 0` and wipe the whole list. Only the tapped video can
+            // be filtered out in that case.
+            state.copy(
+                items = state.items.filterNot {
+                    it.videoKey == item.videoKey || (mid > 0 && it.owner?.mid == mid)
+                },
+            )
         }
         viewModelScope.launch {
             runCatching { api.feedbackDislike(item.id, mid, item.trackId) }

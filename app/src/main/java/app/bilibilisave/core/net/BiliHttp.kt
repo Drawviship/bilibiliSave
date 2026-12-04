@@ -42,6 +42,22 @@ object BiliHttp {
                 chain.proceed(request)
             }
             .build()
+
+    /**
+     * Client for media byte streams: DASH tracks downloaded by the prefetcher and read by the
+     * player.
+     *
+     * OkHttp's `callTimeout` covers the *whole* call including body reads, and a single 1080P
+     * track takes minutes to download, so media must not inherit the API's 40 s budget: with the
+     * shared client every track failed at exactly 40 s (`failed <bvid>: timeout` in the
+     * prefetcher, buffering forever in the player) and had to be downloaded again from scratch.
+     * Everything else (connect/read/write timeouts, connection pool, dispatcher) is shared with
+     * [createClient], so a dead socket still fails instead of hanging.
+     */
+    fun mediaClient(client: OkHttpClient): OkHttpClient =
+        client.newBuilder()
+            .callTimeout(0, TimeUnit.MILLISECONDS)
+            .build()
 }
 
 /** Suspending wrapper around OkHttp's enqueue, cancellable from coroutines. */
@@ -50,7 +66,12 @@ suspend fun Call.await(): Response = suspendCancellableCoroutine { cont ->
         override fun onFailure(call: Call, e: IOException) {
             // Direct evidence that the network is unusable right now. The system's connectivity
             // callbacks are not reliable for this on every OEM (MIUI never reported flight mode).
-            NetworkMonitor.reportFailure()
+            //
+            // Cancellation is not evidence: `invokeOnCancellation` calls `cancel()`, which lands
+            // here as an IOException too. Counting it flipped the app offline after two quick
+            // pull-to-refreshes (the previous refresh got superseded and cancelled), so only
+            // genuine transport failures may move the monitor.
+            if (!call.isCanceled()) NetworkMonitor.reportFailure()
             if (cont.isActive) cont.resumeWithException(e)
         }
 

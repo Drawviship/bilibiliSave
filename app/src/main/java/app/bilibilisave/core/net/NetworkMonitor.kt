@@ -64,6 +64,10 @@ object NetworkMonitor {
     @Volatile
     private var failureStreak = 0
 
+    /** One probe pair at a time; several callbacks can fire in the same second. */
+    @Volatile
+    private var probing = false
+
     fun init(context: Context) {
         if (registered) return
         synchronized(this) {
@@ -71,29 +75,30 @@ object NetworkMonitor {
             val app = context.applicationContext
             appContext = app
             val cm = app.getSystemService(ConnectivityManager::class.java)
-            Log.i(TAG, "init: cm=${cm != null} online=${probe(app)}")
-            _online.value = probe(app)
+            Log.i(TAG, "init: cm=${cm != null}")
+            // Start optimistic: the capability flags below have been observed lying (flight mode
+            // with a VPN still reports INTERNET + VALIDATED), and a pessimistic default would
+            // delay the very first feed load on a working link. A real probe settles the truth.
+            probeAsync("init")
             if (cm == null) return
 
             runCatching {
                 cm.registerDefaultNetworkCallback(
                     object : ConnectivityManager.NetworkCallback() {
                         override fun onAvailable(network: Network) {
-                            update(true, "default onAvailable")
+                            // A capability callback is a *hint*: ask the network before flipping.
+                            probeAsync("default onAvailable")
                         }
 
                         override fun onLost(network: Network) {
-                            update(probe(app), "default onLost")
+                            probeAsync("default onLost")
                         }
 
                         override fun onCapabilitiesChanged(
                             network: Network,
                             caps: NetworkCapabilities,
                         ) {
-                            update(
-                                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
-                                "default caps",
-                            )
+                            probeAsync("default caps")
                         }
                     },
                 )
@@ -181,10 +186,43 @@ object NetworkMonitor {
 
     /** Re-probes the current state; safe to call from `ON_START` / `ON_RESUME`. */
     fun refresh(context: Context) {
-        val app = context.applicationContext
-        appContext = app
-        update(probe(app), "lifecycle refresh")
+        appContext = context.applicationContext
+        // Never trust `probe()` here: coming back from the background is exactly when the
+        // capability flags were stale (flight mode toggled while we were not listening).
+        probeAsync("lifecycle refresh")
     }
+
+    /**
+     * Confirms connectivity with real requests instead of capability flags.
+     *
+     * [probe] only reads `NET_CAPABILITY_INTERNET`/`VALIDATED`, which this device kept reporting
+     * as true in flight mode. Writing `_online` from those flags made the app flip back "online"
+     * every time it returned to the foreground, and the feed then spun for the full call timeout
+     * before falling back to the cache. Two agreeing probes are required because a caching proxy
+     * can answer once while the real route is still down.
+     */
+    private fun probeAsync(reason: String) {
+        // The poll loop owns the state while it runs (we are offline and waiting for recovery);
+        // stacking another probe on top would only race it.
+        if (pollJob?.isActive == true) return
+        synchronized(this) {
+            if (probing) return
+            probing = true
+        }
+        scope.launch {
+            try {
+                val first = probeReal()
+                val second = probeReal()
+                if (first != second) return@launch
+                update(first, reason)
+            } finally {
+                probing = false
+            }
+        }
+    }
+
+    /** Asks for an immediate re-check, e.g. when the user pulls to refresh behind the banner. */
+    fun recheck() = probeAsync("recheck")
 
     /** Synchronous snapshot, for one-off decisions outside composition. */
     fun isOnlineNow(context: Context): Boolean = probe(context.applicationContext)

@@ -24,6 +24,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.sp
 import app.bilibilisave.core.model.DanmakuElem
+import kotlinx.coroutines.delay
 
 /** How long a scrolling comment takes to cross the screen. */
 private const val SCROLL_DURATION_MS = 8000L
@@ -38,6 +39,13 @@ private const val LANE_SPACING_RATIO = 1.35f
 
 /** Fraction of the player height left free at the top (keeps comments off the control bar). */
 private const val TOP_INSET_RATIO = 0.07f
+
+/**
+ * While paused the comments do not move, so the canvas only needs to refresh when the position
+ * changed (seek, scrub). Ten refreshes a second keeps the picture correct without the per-frame
+ * redraw that made a paused player burn CPU on 120 Hz screens.
+ */
+private const val PAUSED_REFRESH_MS = 100L
 
 /**
  * Danmaku renderer.
@@ -57,6 +65,12 @@ fun DanmakuOverlay(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     /**
+     * False while paused or buffering. The per-frame loop then degrades to a slow poll, because
+     * nothing on screen is moving: the old unconditional loop kept invalidating the canvas at
+     * the display refresh rate even with playback stopped.
+     */
+    isPlaying: Boolean = true,
+    /**
      * Height of the system status bar / display cutout in pixels. The video is drawn under them
      * (immersive), so the first lane has to start below them or comments vanish behind the
      * punch-hole camera.
@@ -65,7 +79,7 @@ fun DanmakuOverlay(
 ) {
     if (!enabled || items.isEmpty()) return
 
-    val measurer = rememberTextMeasurer(cacheSize = 512)
+    val measurer = rememberTextMeasurer(cacheSize = 1024)
     val densityScale = LocalDensity.current.density
     var positionMs by remember { mutableLongStateOf(0L) }
 
@@ -76,16 +90,28 @@ fun DanmakuOverlay(
         // offsets its own danmaku layer instead of drawing at y = 0.
         val topInset = maxOf(topInsetPx, heightPx * TOP_INSET_RATIO)
 
-        // Lane assignment only needs a rough text width, so an estimate keeps it O(n) and lets
-        // the actual measurement happen lazily during drawing (cached inside the measurer).
-        val prepared = remember(items, widthPx, heightPx, topInset) {
-            assignLanes(items, widthPx, heightPx, densityScale, topInset)
+        // Lane packing is incremental. The player appends one six-minute segment at a time, and
+        // re-packing (and re-sorting) every comment on each append was the visible hitch when a
+        // new segment arrived: by minute ten that was tens of thousands of entries.
+        val partition = remember(widthPx, heightPx, topInset, densityScale) {
+            DanmakuPartition(widthPx, heightPx, densityScale, topInset)
         }
+        // Mutating the remembered partition during composition is deliberate: it keeps the new
+        // comments on the same frame they arrive, and sync() is a no-op for an unchanged list.
+        val prepared = partition.sync(items)
 
-        LaunchedEffect(items) {
-            while (true) {
-                withFrameNanos { }
-                positionMs = positionProvider()
+        LaunchedEffect(isPlaying) {
+            if (isPlaying) {
+                while (true) {
+                    withFrameNanos { }
+                    positionMs = positionProvider()
+                }
+            } else {
+                while (true) {
+                    val next = positionProvider()
+                    if (next != positionMs) positionMs = next
+                    delay(PAUSED_REFRESH_MS)
+                }
             }
         }
 
@@ -101,9 +127,13 @@ fun DanmakuOverlay(
                 val elapsed = now - entry.elem.progressMs
                 if (elapsed < 0) continue
 
+                // Text layout is the expensive part and a comment does not change, so each one is
+                // measured at most once and reused for every frame it stays on screen.
+                val layout = entry.layout
+                    ?: measure(measurer, entry.elem, entry.textSizeSp).also { entry.layout = it }
+
                 if (entry.isPinned) {
                     if (elapsed > PINNED_DURATION_MS) continue
-                    val layout = measure(measurer, entry.elem, entry.textSizeSp)
                     val x = (widthPx - layout.size.width) / 2f
                     val y = if (entry.elem.isTop) {
                         topInset + entry.lane * entry.laneHeightPx
@@ -113,7 +143,6 @@ fun DanmakuOverlay(
                     drawComment(layout, x, y)
                 } else {
                     if (elapsed > SCROLL_DURATION_MS) continue
-                    val layout = measure(measurer, entry.elem, entry.textSizeSp)
                     val travel = widthPx + layout.size.width
                     val progress = elapsed.toFloat() / SCROLL_DURATION_MS
                     val x = widthPx - progress * travel
@@ -154,6 +183,9 @@ private class PreparedComment(
     val textSizeSp: Float,
 ) {
     val isPinned: Boolean get() = elem.isTop || elem.isBottom
+
+    /** Lazily filled by the canvas the first time this comment becomes visible. */
+    var layout: TextLayoutResult? = null
 }
 
 /** Anything older than a full scroll duration can no longer be on screen. */
@@ -171,6 +203,66 @@ private fun lowerBound(list: List<PreparedComment>, timeMs: Long): Int {
         if (list[mid].elem.progressMs < timeMs) low = mid + 1 else high = mid
     }
     return low
+}
+
+/**
+ * Incrementally maintained lane assignment for the current danmaku list.
+ *
+ * The player hands us a growing list (one segment appended at a time), so appending is the common
+ * case and only a genuinely different list forces a rebuild. The source list is compared by
+ * element identity, which is cheap and exact because segments are merged without copying entries.
+ */
+private class DanmakuPartition(
+    private val widthPx: Float,
+    private val heightPx: Float,
+    private val densityScale: Float,
+    private val topInsetPx: Float,
+) {
+    private val lanes = DanmakuLanes(widthPx, heightPx, densityScale, topInsetPx)
+    private val prepared = ArrayList<PreparedComment>()
+    private var source: List<DanmakuElem>? = null
+
+    fun sync(items: List<DanmakuElem>): List<PreparedComment> {
+        if (source === items) return prepared
+        val previous = source
+        source = items
+        if (previous == null || !isExtension(previous, items) || !isChronologicalTail(items, previous.size)) {
+            lanes.reset()
+            prepared.clear()
+            appendFrom(items, 0)
+        } else {
+            appendFrom(items, previous.size)
+        }
+        return prepared
+    }
+
+    private fun appendFrom(items: List<DanmakuElem>, from: Int) {
+        if (from >= items.size) return
+        val batch = items.subList(from, items.size)
+            .filter { it.isRenderable }
+            .sortedBy { it.progressMs }
+        for (elem in batch) {
+            lanes.assign(elem)?.let(prepared::add)
+        }
+    }
+
+    /** True when [next] starts with the exact same element instances as [previous]. */
+    private fun isExtension(previous: List<DanmakuElem>, next: List<DanmakuElem>): Boolean {
+        if (next.size < previous.size) return false
+        for (i in previous.indices) {
+            if (previous[i] !== next[i]) return false
+        }
+        return true
+    }
+
+    /** True when the appended range cannot contain anything earlier than what we already placed. */
+    private fun isChronologicalTail(items: List<DanmakuElem>, from: Int): Boolean {
+        val last = prepared.lastOrNull()?.elem?.progressMs ?: return true
+        val earliestNew = items.subList(from, items.size)
+            .filter { it.isRenderable }
+            .minOfOrNull { it.progressMs } ?: return true
+        return earliestNew >= last
+    }
 }
 
 /**
@@ -196,6 +288,11 @@ private class Lane {
         lastStartMs = startMs
         lastWidthPx = widthPx
     }
+
+    fun reset() {
+        lastStartMs = Long.MIN_VALUE
+        lastWidthPx = 0f
+    }
 }
 
 /**
@@ -203,52 +300,56 @@ private class Lane {
  * when all lanes are busy. Dropping is deliberate — a densely commented video has thousands of
  * entries, and stacking them on top of each other is unreadable.
  */
-private fun assignLanes(
-    items: List<DanmakuElem>,
-    widthPx: Float,
+private class DanmakuLanes(
+    private val widthPx: Float,
     heightPx: Float,
-    densityScale: Float,
+    private val densityScale: Float,
     topInsetPx: Float,
-): List<PreparedComment> {
-    val renderable = items.filter { it.isRenderable }.sortedBy { it.progressMs }
-    if (renderable.isEmpty()) return emptyList()
+) {
+    val laneHeightPx: Float
 
-    val baseTextSp = BASE_TEXT_SP
-    val baseTextPx = baseTextSp * densityScale
-    val laneHeightPx = baseTextPx * LANE_SPACING_RATIO
+    private val scrollLanes: Array<Lane>
+    private val topFreeAt: LongArray
+    private val bottomFreeAt: LongArray
 
-    val usableHeight = (heightPx - topInsetPx).coerceAtLeast(laneHeightPx)
-    val scrollLaneCount = ((usableHeight * SCROLL_AREA_RATIO) / laneHeightPx)
-        .toInt()
-        .coerceIn(1, 18)
-    val pinnedLaneCount = 4
+    init {
+        val baseTextPx = BASE_TEXT_SP * densityScale
+        laneHeightPx = baseTextPx * LANE_SPACING_RATIO
 
-    val scrollLanes = Array(scrollLaneCount) { Lane() }
-    val topFreeAt = LongArray(pinnedLaneCount) { Long.MIN_VALUE }
-    val bottomFreeAt = LongArray(pinnedLaneCount) { Long.MIN_VALUE }
+        val usableHeight = (heightPx - topInsetPx).coerceAtLeast(laneHeightPx)
+        val scrollLaneCount = ((usableHeight * SCROLL_AREA_RATIO) / laneHeightPx)
+            .toInt()
+            .coerceIn(1, 18)
+        scrollLanes = Array(scrollLaneCount) { Lane() }
+        topFreeAt = LongArray(PINNED_LANE_COUNT) { Long.MIN_VALUE }
+        bottomFreeAt = LongArray(PINNED_LANE_COUNT) { Long.MIN_VALUE }
+    }
 
-    val result = ArrayList<PreparedComment>(renderable.size)
+    fun reset() {
+        scrollLanes.forEach { it.reset() }
+        topFreeAt.fill(Long.MIN_VALUE)
+        bottomFreeAt.fill(Long.MIN_VALUE)
+    }
 
-    for (elem in renderable) {
-        val textSizeSp = baseTextSp * (elem.fontSize.coerceIn(18, 36) / 25f)
+    fun assign(elem: DanmakuElem): PreparedComment? {
+        val textSizeSp = BASE_TEXT_SP * (elem.fontSize.coerceIn(18, 36) / 25f)
         if (elem.isScrolling) {
-            // Rough width estimate: CJK glyphs are ~1em wide, latin ~0.55em.
+            // Rough width estimate: CJK glyphs are ~1em wide, latin ~0.55em. Exact measurement
+            // happens lazily in the canvas; lanes only need a stable approximation.
             val estimatedWidth = estimateWidth(elem.content, textSizeSp * densityScale)
             val lane = scrollLanes.indexOfFirst {
                 it.freeAt(estimatedWidth, widthPx, SCROLL_DURATION_MS) <= elem.progressMs
             }
-            if (lane < 0) continue
+            if (lane < 0) return null
             scrollLanes[lane].occupy(elem.progressMs, estimatedWidth)
-            result += PreparedComment(elem, lane, laneHeightPx, textSizeSp)
-        } else {
-            val freeAt = if (elem.isTop) topFreeAt else bottomFreeAt
-            val lane = freeAt.indexOfFirst { it <= elem.progressMs }
-            if (lane < 0) continue
-            freeAt[lane] = elem.progressMs + PINNED_DURATION_MS
-            result += PreparedComment(elem, lane, laneHeightPx, textSizeSp)
+            return PreparedComment(elem, lane, laneHeightPx, textSizeSp)
         }
+        val freeAt = if (elem.isTop) topFreeAt else bottomFreeAt
+        val lane = freeAt.indexOfFirst { it <= elem.progressMs }
+        if (lane < 0) return null
+        freeAt[lane] = elem.progressMs + PINNED_DURATION_MS
+        return PreparedComment(elem, lane, laneHeightPx, textSizeSp)
     }
-    return result
 }
 
 private fun estimateWidth(content: String, textSizePx: Float): Float {
@@ -264,3 +365,6 @@ private fun estimateWidth(content: String, textSizePx: Float): Float {
  * cuts the number of lanes enough that dense videos turn into a wall of dropped comments.
  */
 private const val BASE_TEXT_SP = 12f
+
+/** Fixed number of lanes reserved for top/bottom pinned comments. */
+private const val PINNED_LANE_COUNT = 4

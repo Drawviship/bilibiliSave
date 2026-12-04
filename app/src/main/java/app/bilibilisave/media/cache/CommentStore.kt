@@ -23,6 +23,19 @@ object CommentStore {
     private const val TAG = "CommentStore"
     private const val DIR_NAME = "comments"
 
+    /**
+     * The reply page size this app always requests.
+     *
+     * Bilibili defaults to 10. Using the default anywhere used to store a half page that the
+     * "already cached" check happily accepted, so replies 11-20 of a thread were never fetched
+     * by anyone. One constant, used by the prefetcher and the player alike, is what keeps the
+     * pages addressable.
+     */
+    const val PAGE_SIZE = 20
+
+    /** Reply pages one thread has, capped by the caller's own limit. */
+    fun pagesFor(total: Int): Int = ((total + PAGE_SIZE - 1) / PAGE_SIZE).coerceAtLeast(1)
+
     @Volatile
     private var dir: File? = null
 
@@ -114,6 +127,38 @@ object CommentStore {
             CommentFeed(comments = data.comments, total = data.total, page = page, fromCache = true)
         }
 
+    /** How many replies page [page] should hold for a thread with [total] replies. */
+    fun pageSizeFor(total: Int, page: Int, pageSize: Int): Int =
+        (total - (page - 1) * pageSize).coerceIn(0, pageSize)
+
+    /**
+     * True when this thread page holds every reply the thread has on that page.
+     *
+     * A page fetched with the wrong page size is *not* complete: the player's first open asked for
+     * the server default (10) while the prefetcher used 20, so page 1 could be a half page that
+     * [hasReplies] called done — replies 11-20 were then never fetched, and the "加载更多" path
+     * (ps=20, pn=2) started at reply 21. Treating a short page as missing makes the prefetcher
+     * refill it instead.
+     */
+    fun hasFullReplies(key: String, root: Long, page: Int, total: Int, pageSize: Int): Boolean {
+        val file = fileFor(key, "r${root}_p$page") ?: return false
+        if (!file.exists()) return false
+        val data = readFile(file) ?: return false
+        if (data.comments.isEmpty()) return false
+        val expected = pageSizeFor(if (total > 0) total else data.total, page, pageSize)
+        return data.comments.size >= expected
+    }
+
+    /** True when every page of a thread (up to [maxPages]) is complete on disk. */
+    fun threadComplete(key: String, root: Long, total: Int, maxPages: Int = 10): Boolean {
+        if (total <= 0) return false
+        val pages = pagesFor(total).coerceAtMost(maxPages.coerceAtLeast(1))
+        for (page in 1..pages) {
+            if (!hasFullReplies(key, root, page, total, PAGE_SIZE)) return false
+        }
+        return true
+    }
+
     fun writeReplies(key: String, root: Long, page: Int, total: Int, comments: List<Comment>) {
         // An empty reply page is not information, it is a failed request: Bilibili answers the
         // reply endpoint with `replies: []` when it throttles us, and the root comment's `count`
@@ -203,24 +248,52 @@ object CommentStore {
     }
 
     /**
-     * Evicts the oldest files until the directory fits in [quotaBytes].
+     * Evicts whole videos until the directory fits in [quotaBytes].
      *
      * Ordering by modification time approximates LRU: a page that was just written (or re-read
      * and refreshed) has the newest stamp. Runs after every write, so the directory never grows
      * past the cap by more than one file.
+     *
+     * Eviction is per *video*, not per file. Deleting the oldest file alone could remove "page 1
+     * of the comments" while leaving the thread pages of the same video behind, producing exactly
+     * the half-cached state the UI cannot render — the thread then shows replies whose root
+     * comment is gone. A video's description, comment pages and reply pages are all-or-nothing.
      */
     private fun trimToQuota() {
+        runCatching { trimToQuotaNow() }
+    }
+
+    /**
+     * Applies the current [quotaBytes] immediately.
+     *
+     * A quota that is merely stored takes effect on the next write, so shrinking the comment
+     * budget in Settings freed nothing until the user happened to cache another video. Blocking
+     * (walks the directory): call from IO. Also used by [trimToQuota] after every write.
+     */
+    fun trimToQuotaNow() {
         val root = dir ?: return
         runCatching {
-            val files = root.listFiles()?.sortedBy { it.lastModified() } ?: return
+            val files = root.listFiles()?.filter { it.isFile } ?: return
+            // Group by videoKey; the greedy prefix keeps keys that contain '_' intact.
+            val groups = files.groupBy { file ->
+                KEYED_FILE.matchEntire(file.name)?.groupValues?.get(1) ?: file.name
+            }
             var total = files.sumOf { it.length() }
-            for (file in files) {
+            val oldestFirst = groups.entries.sortedBy { (_, group) ->
+                group.maxOf { it.lastModified() }
+            }
+            for ((_, group) in oldestFirst) {
                 if (total <= quotaBytes) break
-                val size = file.length()
-                if (file.delete()) total -= size
+                for (file in group) {
+                    val size = file.length()
+                    if (file.delete()) total -= size
+                }
             }
         }
     }
+
+    /** `<sanitizedVideoKey>_<detail|pN|rRoot_pN>.json` */
+    private val KEYED_FILE = Regex("^(.*)_(?:detail|p\\d+|r\\d+_p\\d+)\\.json$")
 
     private fun now(): Long = System.currentTimeMillis()
 }

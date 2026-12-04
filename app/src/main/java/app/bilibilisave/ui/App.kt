@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -23,6 +24,7 @@ import app.bilibilisave.core.model.FeedItem
 import app.bilibilisave.core.model.Owner
 import app.bilibilisave.media.cache.CachedMeta
 import app.bilibilisave.ui.cache.CacheManagerScreen
+import app.bilibilisave.ui.download.DownloadScreen
 import app.bilibilisave.ui.feed.FeedScreen
 import app.bilibilisave.ui.history.HistoryScreen
 import app.bilibilisave.ui.login.LoginScreen
@@ -42,6 +44,9 @@ import app.bilibilisave.ui.settings.SettingsScreen
 private sealed interface Screen {
     data class Player(val video: FeedItem) : Screen
     data class Space(val mid: Long, val name: String, val face: String?) : Screen
+
+    /** The download queue; pushed above the tabs so it keeps the cache page underneath. */
+    object Downloads : Screen
 }
 
 @Composable
@@ -50,11 +55,19 @@ fun BiliSaveAppRoot() {
     var loggingIn by remember { mutableStateOf(false) }
     var feedRefreshKey by remember { mutableIntStateOf(0) }
     val backStack = remember { mutableStateListOf<Screen>() }
+    // The tabs leave composition whenever a screen is pushed on top of them. Their `rememberSaveable`
+    // state (the feed grid's scroll position, the cache page filters) has to survive that, otherwise
+    // closing the player drops the user back at the top of the feed.
+    val tabState = rememberSaveableStateHolder()
 
     val pop: () -> Unit = {
         if (backStack.isNotEmpty()) backStack.removeAt(backStack.lastIndex)
     }
-    val push: (Screen) -> Unit = { backStack.add(it) }
+    val push: (Screen) -> Unit = { screen ->
+        // A quick double tap on a card used to push the same player twice. The duplicate looked
+        // like a dead "back" button: it covered the first copy, and popping went to the other one.
+        if (backStack.lastOrNull() != screen) backStack.add(screen)
+    }
 
     if (loggingIn) {
         LoginScreen(
@@ -91,16 +104,26 @@ fun BiliSaveAppRoot() {
             return
         }
 
+        Screen.Downloads -> {
+            DownloadScreen(onBack = pop)
+            return
+        }
+
         null -> Unit
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Box(modifier = Modifier.weight(1f)) {
-            when (tab) {
-                0 -> FeedScreen(refreshKey = feedRefreshKey, onItemClick = { push(Screen.Player(it)) })
-                1 -> CacheManagerScreen(onOpenVideo = { meta -> push(Screen.Player(meta.toFeedItem())) })
-                2 -> HistoryScreen(onOpenVideo = { push(Screen.Player(it)) })
-                else -> SettingsScreen(onOpenLogin = { loggingIn = true })
+            tabState.SaveableStateProvider("tab_$tab") {
+                when (tab) {
+                    0 -> FeedScreen(refreshKey = feedRefreshKey, onItemClick = { push(Screen.Player(it)) })
+                    1 -> CacheManagerScreen(
+                        onOpenVideo = { meta -> push(Screen.Player(meta.toFeedItem())) },
+                        onOpenDownloads = { push(Screen.Downloads) },
+                    )
+                    2 -> HistoryScreen(onOpenVideo = { push(Screen.Player(it)) })
+                    else -> SettingsScreen(onOpenLogin = { loggingIn = true })
+                }
             }
         }
         NavigationBar {

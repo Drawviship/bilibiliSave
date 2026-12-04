@@ -1,6 +1,7 @@
 package app.bilibilisave.data
 
 import app.bilibilisave.core.model.AppFeedEnvelope
+import app.bilibilisave.core.model.AppFeedPage
 import app.bilibilisave.core.model.Comment
 import app.bilibilisave.core.model.CommentFeed
 import app.bilibilisave.core.model.CommentPageInfo
@@ -103,12 +104,31 @@ class BiliApi(
     }
 
     /**
-     * Mints a `bili_ticket` (3-day JWT-ish token) which measurably reduces `-352` risk.
+     * Mints a `bili_ticket` (3-day token) which measurably reduces `-352` risk.
      * Requires a logged-in cookie (`bili_jct`); silently skipped otherwise.
+     *
+     * The guard used to be `if (has("bili_ticket")) return`, which never re-minted: three days
+     * after login every request carried an expired ticket. Worse, the expiry was persisted as
+     * the *cookie* `bili_ticket_expires`, so it was also sent in the Cookie header. The expiry
+     * now lives in the jar's metadata, is checked, and is never serialized as a cookie.
      */
     private suspend fun ensureTicket() {
-        if (cookieJar.has("bili_ticket")) return
-        val csrf = cookieJar["bili_jct"] ?: return
+        val now = System.currentTimeMillis() / 1000
+        // Migrate the legacy cookie-encoded expiry: it must not be sent as a header any more.
+        val legacyExpiry = cookieJar[COOKIE_TICKET_EXPIRES]?.toLongOrNull()
+        if (legacyExpiry != null) cookieJar.remove(COOKIE_TICKET_EXPIRES)
+        val expiresAt = cookieJar.getMeta(COOKIE_TICKET_EXPIRES)?.toLongOrNull() ?: legacyExpiry
+        val hasFreshTicket = cookieJar.has(COOKIE_TICKET) &&
+            expiresAt != null &&
+            expiresAt > now + TICKET_SKEW_SECONDS
+        if (hasFreshTicket) return
+
+        val csrf = cookieJar["bili_jct"]?.takeIf { it.isNotBlank() }
+        if (csrf == null) {
+            // Not logged in: an expired ticket is dead weight. Drop it so nothing sends it.
+            cookieJar.remove(COOKIE_TICKET)
+            return
+        }
         val ts = System.currentTimeMillis() / 1000
         val hexsign = BiliCrypto.hmacSha256Hex(TICKET_HMAC_KEY, "ts$ts")
         val form = FormBody.Builder()
@@ -130,16 +150,32 @@ class BiliApi(
         if (parsed.code != 0) return
         val data = parsed.data ?: return
         val ticket = data.ticket?.takeIf { it.isNotBlank() } ?: return
-        cookieJar.put("bili_ticket", ticket)
-        val ttl = data.ttl.takeIf { it > 0 } ?: 259200L
-        cookieJar.put("bili_ticket_expires", (ts + ttl).toString())
+        cookieJar.put(COOKIE_TICKET, ticket)
+        val ttl = data.ttl.takeIf { it > 0 } ?: DEFAULT_TICKET_TTL_SECONDS
+        cookieJar.putMeta(COOKIE_TICKET_EXPIRES, (ts + ttl).toString())
+    }
+
+    /**
+     * Runs one WBI-signed request, re-signing once if the server answers with risk control.
+     *
+     * Bilibili rotates the mixin key on its own schedule. Before this, a rotated key kept every
+     * signed endpoint answering `-352` until the (previously six-hour) TTL expired, which looked
+     * like the whole app had been blocked. One retry only: a genuine rate limit must surface to
+     * the user, not turn into a retry storm.
+     */
+    private suspend fun <T> withFreshWbi(block: suspend () -> T): T = try {
+        block()
+    } catch (e: BiliApiException) {
+        if (!e.isRiskControlled) throw e
+        wbi.invalidate()
+        block()
     }
 
     /**
      * Home recommendation feed. [freshIdx] acts as the page cursor: increment it for every
      * "load more" request so the server returns a fresh batch instead of repeats.
      */
-    suspend fun recommendPc(freshIdx: Int, pageSize: Int = 12): List<FeedItem> {
+    suspend fun recommendPc(freshIdx: Int, pageSize: Int = 12): List<FeedItem> = withFreshWbi {
         val params = mapOf(
             "web_location" to BiliConstants.WEB_LOCATION_RCMD,
             "feed_version" to "V8",
@@ -157,7 +193,10 @@ class BiliApi(
         val query = wbi.signQuery(params)
         val url = "${BiliConstants.API_HOST}/x/web-interface/wbi/index/top/feed/rcmd?$query"
         val parsed = get<ApiResponse<RcmdData>>(url)
-        return parsed.data?.item.orEmpty().filter { it.isVideo }
+        // Risk control answers with -352 and an empty body, *not* an error status. Treating that
+        // as "no more videos" emptied the feed and made the prefetcher reset its cursor.
+        if (parsed.code != 0) throw BiliApiException(parsed.code, parsed.message)
+        parsed.data?.item.orEmpty().filter { it.isVideo }
     }
 
     /**
@@ -166,7 +205,7 @@ class BiliApi(
      * [qn] 127 asks for the best available; the server downgrades when the account is not
      * entitled. `fnval=4048` == DASH + HDR + 4K + Dolby audio + Dolby vision + 8K + AV1 flags.
      */
-    suspend fun playUrl(videoKey: String, cid: Long, qn: Int = 127): PlayInfo {
+    suspend fun playUrl(videoKey: String, cid: Long, qn: Int = 127): PlayInfo = withFreshWbi {
         val params = buildMap {
             if (videoKey.startsWith("av")) {
                 put("avid", videoKey.removePrefix("av"))
@@ -186,7 +225,7 @@ class BiliApi(
         if (parsed.code != 0) {
             throw BiliApiException(parsed.code, parsed.message)
         }
-        return parsed.data ?: throw BiliApiException(-1, "playurl returned no data")
+        parsed.data ?: throw BiliApiException(-1, "playurl returned no data")
     }
 
     /**
@@ -284,6 +323,7 @@ class BiliApi(
         // The bili_ticket is bound to the session, so it must be re-minted after login.
         cookieJar.remove(COOKIE_TICKET)
         cookieJar.remove(COOKIE_TICKET_EXPIRES)
+        cookieJar.removeMeta(COOKIE_TICKET_EXPIRES)
         val parsed = url.toHttpUrlOrNull() ?: return false
         val values = LOGIN_COOKIE_KEYS.mapNotNull { name ->
             parsed.queryParameter(name)?.takeIf { it.isNotBlank() }?.let { name to it }
@@ -299,7 +339,20 @@ class BiliApi(
      * Returns null on transport failure, but a *deserialization* failure is logged loudly: it is
      * indistinguishable from "not logged in" to the caller, and has silently broken login before.
      */
-    suspend fun navInfo(): NavData? {
+    suspend fun navInfo(): NavData? = navInfoChecked()?.second
+
+    /**
+     * `/x/web-interface/nav` with the envelope code preserved.
+     *
+     * [navInfo] hides the code because the profile is usually all the caller needs. Callers
+     * that *act* on "not logged in" (dropping the session cookies) must only do so when the
+     * server actually accepted the request (`code == 0`): a risk-control blip can answer with
+     * `data.isLogin == false` too, and treating that as "the session died" would sign the user
+     * out on a transient error.
+     *
+     * @return null on transport/decode failure; otherwise `code to data`.
+     */
+    suspend fun navInfoChecked(): Pair<Int, NavData?>? {
         val body = runCatching {
             rawGet("${BiliConstants.API_HOST}/x/web-interface/nav")
         }.onFailure { android.util.Log.w(NAV_TAG, "nav request failed", it) }.getOrNull()
@@ -309,7 +362,7 @@ class BiliApi(
             if (parsed.code != 0) {
                 android.util.Log.w(NAV_TAG, "nav code=${parsed.code} msg=${parsed.message}")
             }
-            parsed.data
+            parsed.code to parsed.data
         }.onFailure {
             android.util.Log.w(NAV_TAG, "nav parse failed: ${body.take(400)}", it)
         }.getOrNull()
@@ -357,7 +410,7 @@ class BiliApi(
     // ---------------------------------------------------------------------------------------
 
     /** `GET /x/web-interface/wbi/view` — title, description, publish time, stats, page list. */
-    suspend fun videoDetail(videoKey: String): VideoDetail {
+    suspend fun videoDetail(videoKey: String): VideoDetail = withFreshWbi {
         val params = buildMap {
             if (videoKey.startsWith("av")) {
                 put("aid", videoKey.removePrefix("av"))
@@ -372,7 +425,7 @@ class BiliApi(
         if (parsed.code != 0) {
             throw BiliApiException(parsed.code, parsed.message)
         }
-        return parsed.data ?: throw BiliApiException(-1, "view returned no data")
+        parsed.data ?: throw BiliApiException(-1, "view returned no data")
     }
 
     /**
@@ -412,12 +465,18 @@ class BiliApi(
         )
     }
 
-    /** Replies inside one thread (`/x/v2/reply/reply`). */
+    /**
+     * Replies inside one thread (`/x/v2/reply/reply`).
+     *
+     * [pageSize] defaults to 20 to match the rest of the app: the prefetcher always cached whole
+     * 20-reply pages while the player's first open asked for the server default (10) and stored
+     * that as page 1 — replies 11-20 then had no home and were missing forever.
+     */
     suspend fun commentReplies(
         oid: Long,
         root: Long,
         page: Int = 1,
-        pageSize: Int = 10,
+        pageSize: Int = 20,
     ): CommentFeed {
         val url = "${BiliConstants.API_HOST}/x/v2/reply/reply" +
             "?type=1&oid=$oid&root=$root&pn=$page&ps=$pageSize"
@@ -434,23 +493,24 @@ class BiliApi(
     }
 
     /** An uploader's video list (`/x/space/wbi/arc/search`). */
-    suspend fun spaceVideos(mid: Long, page: Int = 1, pageSize: Int = 25): List<SpaceVideo> {
-        val params = mapOf(
-            "mid" to mid.toString(),
-            "ps" to pageSize.toString(),
-            "pn" to page.toString(),
-            "order" to "pubdate",
-            "platform" to "web",
-            "web_location" to "1550101",
-        )
-        val query = wbi.signQuery(params)
-        val url = "${BiliConstants.API_HOST}/x/space/wbi/arc/search?$query"
-        val parsed = get<ApiResponse<SpaceArchiveData>>(url)
-        if (parsed.code != 0) {
-            throw BiliApiException(parsed.code, parsed.message)
+    suspend fun spaceVideos(mid: Long, page: Int = 1, pageSize: Int = 25): List<SpaceVideo> =
+        withFreshWbi {
+            val params = mapOf(
+                "mid" to mid.toString(),
+                "ps" to pageSize.toString(),
+                "pn" to page.toString(),
+                "order" to "pubdate",
+                "platform" to "web",
+                "web_location" to "1550101",
+            )
+            val query = wbi.signQuery(params)
+            val url = "${BiliConstants.API_HOST}/x/space/wbi/arc/search?$query"
+            val parsed = get<ApiResponse<SpaceArchiveData>>(url)
+            if (parsed.code != 0) {
+                throw BiliApiException(parsed.code, parsed.message)
+            }
+            parsed.data?.list?.vlist.orEmpty()
         }
-        return parsed.data?.list?.vlist.orEmpty()
-    }
 
     /** Follower count for the space header. Best-effort: the list is useful without it. */
     suspend fun spaceStat(mid: Long): SpaceStat? = runCatching {
@@ -462,7 +522,7 @@ class BiliApi(
         max: Long = 0,
         viewAt: Long = 0,
         pageSize: Int = 20,
-    ): HistoryData {
+    ): HistoryData = withFreshWbi {
         val params = mapOf(
             "max" to max.toString(),
             "view_at" to viewAt.toString(),
@@ -475,7 +535,7 @@ class BiliApi(
             "${BiliConstants.API_HOST}/x/web-interface/history/cursor?$query",
         )
         if (parsed.code != 0) throw BiliApiException(parsed.code, parsed.message)
-        return parsed.data ?: HistoryData()
+        parsed.data ?: HistoryData()
     }
 
     /**
@@ -540,9 +600,15 @@ class BiliApi(
 
     /**
      * App-side recommendation feed (`app.bilibili.com/x/v2/feed/index`), signed with the legacy
-     * appkey scheme. Uses an `idx` cursor instead of the web's `fresh_idx`.
+     * appkey scheme.
+     *
+     * [idx] is an exclusive upper bound, not a page number: the server answers with the ten cards
+     * directly below it (`idx-1` … `idx-10`), and `idx <= 0` means "the newest cards" (the first
+     * card carries a timestamp-like idx). Verified against the live endpoint: `idx=0` returns
+     * `…674 …665`, `idx=1` returns `0 … -9`, `idx=1796401665` returns `…664 …655`. Incrementing
+     * the cursor by one therefore walks back into the *start* of the feed instead of forward.
      */
-    suspend fun recommendApp(idx: Int): List<FeedItem> {
+    suspend fun recommendApp(idx: Int): AppFeedPage {
         val params = LinkedHashMap<String, String>()
         params["appkey"] = BiliConstants.APP_KEY_ANDROID
         params["build"] = "8760000"
@@ -563,10 +629,21 @@ class BiliApi(
         val body = rawGet(url)
         val parsed = runCatching {
             BiliJson.decodeFromString<AppFeedEnvelope>(body)
-        }.getOrNull() ?: return emptyList()
-        return parsed.data?.items.orEmpty()
-            .filter { it.isVideo }
-            .mapNotNull { it.toFeedItem() }
+        }.getOrNull() ?: throw BiliApiException(0, "推荐流响应解析失败")
+        // Same trap as the web feed: -352 arrives as `code != 0` with an empty `data`. Returning
+        // `emptyList()` silently cleared the feed and stopped the prefetcher from advancing.
+        if (parsed.code != 0) throw BiliApiException(parsed.code, parsed.message)
+        val cards = parsed.data?.items.orEmpty()
+        // The cursor comes from the *last raw card* — filtering non-video cards first would skip
+        // the ads/banners that still occupy a slot, and the next page would overlap this one.
+        val next = cards.lastOrNull { it.idx != null }
+            ?.idx
+            ?.coerceIn(0L, Int.MAX_VALUE.toLong())
+            ?.toInt()
+        return AppFeedPage(
+            items = cards.filter { it.isVideo }.mapNotNull { it.toFeedItem() },
+            nextIdx = next,
+        )
     }
 
     private suspend inline fun <reified T> get(url: String): T {
@@ -601,7 +678,18 @@ class BiliApi(
         const val REASON_UPLOADER = 2
 
         const val COOKIE_TICKET = "bili_ticket"
+
+        /**
+         * Expiry, persisted in [BiliCookieJar]'s metadata — **never** as a cookie. It was once
+         * stored as a cookie, which meant it was sent in the `Cookie` header on every request.
+         */
         const val COOKIE_TICKET_EXPIRES = "bili_ticket_expires"
+
+        /** Re-mint a little early instead of racing the exact expiry second. */
+        const val TICKET_SKEW_SECONDS = 60L
+
+        /** Fallback when the server omits `ttl` (the web client sees ~3 days). */
+        const val DEFAULT_TICKET_TTL_SECONDS = 259200L
 
         const val NAV_TAG = "BiliNav"
 

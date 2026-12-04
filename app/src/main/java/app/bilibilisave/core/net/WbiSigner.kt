@@ -87,6 +87,13 @@ class WbiSigner(
     private fun nowSeconds(): Long = System.currentTimeMillis() / 1000
 
     private companion object {
-        const val TTL_SECONDS = 6 * 3600L
+        /**
+         * Bilibili rotates the `wbi_img`/`wbi_sub` keys on its own schedule (a day or less).
+         * A long cache was pure downside: once the key rotated, every signed request answered
+         * `-352` until the six-hour TTL expired. One hour keeps the extra `nav` request cheap
+         * (only when signed calls are actually made) and, together with [invalidate] on a risk
+         * response, keeps a rotated key from poisoning a whole session.
+         */
+        const val TTL_SECONDS = 3600L
     }
 }

@@ -40,6 +40,7 @@ object PrefetchEngine {
         // `downloadTrack` would leave the finished track unprotected while the other one downloads.
         val protectedKeys = ArrayList<String>(2)
         DownloadMeter.begin(job.title ?: job.bvid)
+        val now = System.currentTimeMillis()
         try {
             val info = api.playUrl(job.bvid, job.cid)
             val video = VodCache.pickVideo(info)
@@ -76,7 +77,11 @@ object PrefetchEngine {
                     audioKey = audioKey,
                     qualityId = video.id,
                     height = video.height,
-                    savedAt = System.currentTimeMillis(),
+                    savedAt = now,
+                    // The feed never showed this video, so without a `lastSeenAt` the retention
+                    // sweep treated every deep-page prefetch as "slid off the feed" and deleted it
+                    // after three refreshes. Downloading it *is* the user showing interest.
+                    lastSeenAt = now,
                 ),
             )
 
@@ -134,6 +139,33 @@ object PrefetchEngine {
         // handful of requests, so the tail is completed across runs instead of being lost.
         val budget = intArrayOf(replyBudget)
         var replyPages = 0
+        var hintsDone = 0
+        // Threads recorded by the prefetcher (every thread of a cached comment page) and by the
+        // player (threads the user opened). Oldest first so nothing starves. This is what makes
+        // "threads that were not in the 6-request budget" reachable at all.
+        for (hint in ThreadHintStore.next(MAX_REPLY_HINTS_PER_RUN)) {
+            if (budget[0] <= 0) break
+            if (System.currentTimeMillis() >= deadlineMillis) break
+            hintsDone++
+            val spent = cacheThread(
+                api = api,
+                videoKey = hint.videoKey,
+                oid = hint.oid,
+                root = Comment(rpid = hint.rpid, count = hint.count),
+                budget = budget,
+                maxPages = MAX_REPLY_PAGES_PER_HINT,
+            )
+            if (spent == null) {
+                Log.w(TAG, "thread backfill stopped (throttled or offline)")
+                break
+            }
+            replyPages += spent
+            if (CommentStore.threadComplete(hint.videoKey, hint.rpid, hint.count)) {
+                ThreadHintStore.remove(hint)
+            }
+        }
+
+        // Fallback for caches written before the hint list existed: scan page-1 threads.
         var scanned = 0
         for (meta in CachedMetaStore.all()) {
             if (budget[0] <= 0) break
@@ -143,14 +175,21 @@ object PrefetchEngine {
             val page = CommentStore.readPage(meta.bvid, 1) ?: continue
             if (page.comments.isEmpty()) continue
             scanned++
-            for (comment in page.comments.sortedBy { it.count }) {
+            val threads = page.comments
+                .filter { it.count > 0 && it.rpid > 0 }
+                .sortedByDescending { it.count } // hot threads first; they are the ones still incomplete
+            for (comment in threads) {
                 if (budget[0] <= 0) break
-                if (comment.count <= 0) continue
-                replyPages += cacheThread(api, meta.bvid, meta.aid, comment, budget)
+                val spent = cacheThread(api, meta.bvid, meta.aid, comment, budget)
+                if (spent == null) {
+                    Log.w(TAG, "thread backfill stopped (throttled or offline)")
+                    break
+                }
+                replyPages += spent
             }
         }
         if (done > 0 || replyPages > 0) {
-            Log.i(TAG, "comments backfilled=$done replyPages=$replyPages")
+            Log.i(TAG, "comments backfilled=$done replyPages=$replyPages hints=$hintsDone")
         }
         return done + replyPages
     }
@@ -283,34 +322,138 @@ object PrefetchEngine {
         // replies offline, and a single request often only covers the first 20. Requests are
         // budgeted because a hot section can have hundreds of threads — the remainder is
         // picked up by [backfillComments] on later worker runs.
+        //
+        // Every thread is remembered in [ThreadHintStore], not only the ones this budget can
+        // reach: backfill consumes the hint list, which is how a 100-reply thread eventually
+        // becomes complete instead of waiting for a run that happens to give it 6 requests.
+        ThreadHintStore.add(videoKey, oid, feed.comments)
         val budget = intArrayOf(MAX_INITIAL_REPLY_REQUESTS)
-        var threads = 0
-        var replyPages = 0
-        // Smallest threads first: a 1-2 reply thread is complete after one request, which
-        // maximises the number of fully cached threads within the same budget.
-        for (comment in feed.comments.sortedBy { it.count }) {
-            if (budget[0] <= 0) break
-            if (comment.count <= 0) continue
-            val spent = cacheThread(api, videoKey, oid, comment, budget)
-            if (spent > 0) {
-                threads++
-                replyPages += spent
-            }
-        }
+        val spent = cacheThreads(
+            api = api,
+            videoKey = videoKey,
+            oid = oid,
+            roots = feed.comments,
+            budget = budget,
+            maxPagesPerThread = MAX_INITIAL_REPLY_PAGES,
+        )
 
         Log.i(
             TAG,
-            "comments $videoKey: page1=${feed.comments.size}/${feed.total} " +
-                "threads=$threads replyPages=$replyPages",
+            "comments $videoKey: page1=${feed.comments.size}/${feed.total} replyPages=$spent",
         )
     }
 
     /**
-     * Fetches every page of one thread's replies, spending from [budget] (a single-element
-     * counter shared by the whole video). Stops early when the server returns an empty page,
-     * when the thread is already complete on disk, or when the budget runs out.
+     * Fills thread pages page-by-page across the threads of one video: round 1 gives every
+     * thread its first page, round 2 its second page, and so on.
      *
-     * @return number of requests actually spent.
+     * The old per-thread loop (`thread 1: pages 1..N`, then `thread 2`) handed the whole 6-request
+     * budget to the first couple of threads, so with hot (large) threads first almost no thread
+     * was complete and the offline view of a thread showed only its first 20 replies. Going page
+     * first means six requests produce six threads' first pages — the state the UI actually
+     * needs — and the tail is finished by [backfillComments].
+     *
+     * Threads are ordered by reply count, hottest first: a 100-reply thread is the one the user
+     * will open, while a 1-reply thread is already complete after one request anyway.
+     *
+     * @return requests spent.
+     */
+    private suspend fun cacheThreads(
+        api: BiliApi,
+        videoKey: String,
+        oid: Long,
+        roots: List<Comment>,
+        budget: IntArray,
+        maxPagesPerThread: Int,
+    ): Int {
+        val threads = roots
+            .filter { it.rpid > 0 && it.count > 0 }
+            .sortedByDescending { it.count }
+            .take(MAX_REPLY_THREADS_PER_VIDEO)
+        if (threads.isEmpty()) return 0
+        var spent = 0
+        for (page in 1..maxPagesPerThread) {
+            if (budget[0] <= 0) break
+            var fetchedThisRound = false
+            for (root in threads) {
+                if (budget[0] <= 0) break
+                val pages = CommentStore.pagesFor(root.count)
+                    .coerceAtMost(MAX_REPLY_PAGES_PER_THREAD)
+                if (page > pages) continue
+                if (CommentStore.hasFullReplies(videoKey, root.rpid, page, root.count, CommentStore.PAGE_SIZE)) {
+                    continue
+                }
+                when (fetchThreadPage(api, videoKey, oid, root, page, budget)) {
+                    ThreadFetch.FETCHED -> {
+                        spent++
+                        fetchedThisRound = true
+                    }
+                    ThreadFetch.SKIPPED -> Unit
+                    ThreadFetch.STOP -> return spent
+                }
+            }
+            if (!fetchedThisRound) break
+        }
+        return spent
+    }
+
+    /** Outcome of one thread-page request. */
+    private enum class ThreadFetch {
+        /** Page stored and budget charged. */
+        FETCHED,
+
+        /** Request failed in a way worth retrying later; the thread is left incomplete. */
+        SKIPPED,
+
+        /**
+         * Risk control (`-352`/`-412`) or a dead network: stop the whole run instead of spending
+         * the remaining budget on requests that will be rejected the same way.
+         */
+        STOP,
+    }
+
+    /** Fetches and stores one page of one thread, charging [budget] only on success. */
+    private suspend fun fetchThreadPage(
+        api: BiliApi,
+        videoKey: String,
+        oid: Long,
+        root: Comment,
+        page: Int,
+        budget: IntArray,
+    ): ThreadFetch {
+        if (budget[0] <= 0) return ThreadFetch.STOP
+        delay(THREAD_REQUEST_GAP_MS)
+        val replies = try {
+            api.commentReplies(oid, root.rpid, page, CommentStore.PAGE_SIZE)
+        } catch (e: BiliApiException) {
+            // -352/-412 means throttling for the rest of the run; going on would just burn requests
+            // and make the next run start from an even worse position.
+            Log.w(TAG, "reply page rejected code=${e.code} root=${root.rpid}")
+            return ThreadFetch.STOP
+        } catch (e: java.io.IOException) {
+            Log.w(TAG, "reply page network failure root=${root.rpid}: ${e.message}")
+            return ThreadFetch.STOP
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "reply page failed root=${root.rpid}: ${e.message}")
+            return ThreadFetch.SKIPPED
+        }
+        if (replies.comments.isEmpty()) {
+            // Bilibili answers with an empty list while throttling; the empty page is not stored
+            // (CommentStore drops it) and the next run retries the thread.
+            Log.w(TAG, "reply page empty for root=${root.rpid} count=${root.count}")
+            return ThreadFetch.STOP
+        }
+        CommentStore.writeReplies(videoKey, root.rpid, page, replies.total, replies.comments)
+        budget[0]--
+        return ThreadFetch.FETCHED
+    }
+
+    /**
+     * Completes one thread's pages, spending from [budget].
+     *
+     * @return requests spent, or null when the run must stop (throttled / offline).
      */
     private suspend fun cacheThread(
         api: BiliApi,
@@ -318,27 +461,21 @@ object PrefetchEngine {
         oid: Long,
         root: Comment,
         budget: IntArray,
-    ): Int {
-        val pages = ((root.count + REPLIES_PER_PAGE - 1) / REPLIES_PER_PAGE)
-            .coerceIn(1, MAX_REPLY_PAGES_PER_THREAD)
+        maxPages: Int = MAX_REPLY_PAGES_PER_THREAD,
+    ): Int? {
+        val pages = CommentStore.pagesFor(root.count).coerceAtMost(maxPages)
         var spent = 0
         for (page in 1..pages) {
             if (budget[0] <= 0) break
-            if (CommentStore.hasReplies(videoKey, root.rpid, page)) continue
-            delay(THREAD_REQUEST_GAP_MS)
-            val replies = runCatching { api.commentReplies(oid, root.rpid, page, REPLIES_PER_PAGE) }
-                .getOrNull() ?: break
-            if (page == 1 && replies.comments.isEmpty() && root.count > 0) {
-                // Bilibili answers the reply endpoint with an empty list while throttling; the
-                // empty page is not stored (CommentStore drops it) and the next run retries.
-                Log.w(TAG, "reply page empty for root=${root.rpid} count=${root.count}")
-                break
+            // A short page (fetched with the wrong page size earlier) counts as missing: refill it.
+            if (CommentStore.hasFullReplies(videoKey, root.rpid, page, root.count, CommentStore.PAGE_SIZE)) {
+                continue
             }
-            CommentStore.writeReplies(videoKey, root.rpid, page, replies.total, replies.comments)
-            budget[0]--
-            spent++
-            // The thread had fewer replies than its counter claimed.
-            if (replies.comments.isEmpty()) break
+            when (fetchThreadPage(api, videoKey, oid, root, page, budget)) {
+                ThreadFetch.FETCHED -> spent++
+                ThreadFetch.SKIPPED -> Unit
+                ThreadFetch.STOP -> return null
+            }
         }
         return spent
     }
@@ -346,13 +483,23 @@ object PrefetchEngine {
     /** First-page reply requests a single prefetch may spend. */
     private const val MAX_INITIAL_REPLY_REQUESTS = 6
 
+    /** Reply pages one prefetch tries to reach, page-major across threads (rounds). */
+    private const val MAX_INITIAL_REPLY_PAGES = 2
+
+    /** Threads of one video considered by a prefetch; hot ones first, the rest wait for backfill. */
+    private const val MAX_REPLY_THREADS_PER_VIDEO = 20
+
     /** Reply requests a single backfill run may spend across all cached videos. */
     private const val MAX_REPLY_BACKFILL = 10
 
     /** Videos whose threads a single backfill run inspects (bounds the scan). */
     private const val MAX_REPLY_SCAN_VIDEOS = 8
 
-    private const val REPLIES_PER_PAGE = 20
+    /** Thread hints one backfill run consumes (each may cost several requests). */
+    private const val MAX_REPLY_HINTS_PER_RUN = 4
+
+    /** Pages per hinted thread in one backfill run; keeps a single hot thread from eating the run. */
+    private const val MAX_REPLY_PAGES_PER_HINT = 2
 
     /** Cap on pages of one thread; a "1000 reply" thread is not worth 50 requests. */
     private const val MAX_REPLY_PAGES_PER_THREAD = 10

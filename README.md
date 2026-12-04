@@ -1,5 +1,7 @@
 # bilibiliSave
 
+`v0.2.1` · Android 26+ · Kotlin + Jetpack Compose
+
 一个 **Android 单端** 的 B 站第三方客户端。与常见竞品不同，它的核心特色不是「刷得更爽」，而是
 **推荐流驱动的自动预缓存**：后台沿着推荐流（从第 3 页起，避开首页那几屏）自己往后翻，把翻到的视频
 （DASH 视频流 + 音频流 + 弹幕 + 简介 + 评论 + 楼中楼）整条写入本地磁盘缓存，点开即秒开，断网也能看。
@@ -23,19 +25,22 @@
 | **弹幕随视频一起缓存（离线也有弹幕）** | ✅ 已落盘 `files/danmaku/` |
 | **简介 / 评论区 / 楼中楼** | ✅ 已实现（tab 切换，评论分页） |
 | **简介与评论随视频一起缓存** | ✅ 已落盘 `files/comments/` |
-| 推荐流自动预缓存（前 N 条整条落盘） | ✅ 已落盘 4.9GB+ / 配额 90% 自动补 |
+| 推荐流自动预缓存（每次补足 N 条整条落盘，第 3 页起） | ✅ 已落盘 4.9GB+ / 配额 90% 自动补 |
 | 缓存元数据持久化 + 断网离线播放 | ✅ 飞行模式验证通过 |
 | 离线模式列表（断网时展示已缓存内容） | ✅ 已实现 |
 | 缓存管理页（占用统计、排序、单条删除、清空） | ✅ 删除一条实测释放 172MB |
 | 预取策略设置（开关/条数/时长上限/Wi-Fi/配额） | ✅ 生效（关掉后不再预取） |
 | 不感兴趣（本地屏蔽类似内容 + 上报 B 站） | ✅ 已实现（长按卡片） |
-| 竖屏 Story 流 / 搜索 / 评论 / 动态 / 收藏历史 | ⏳ 待实现 |
+| 搜索 / 动态 / 收藏 / 稍后再看 | ⏳ 待实现（ROADMAP M4） |
+| 竖屏 Story 流 | ❌ 已放弃（见 [`docs/ROADMAP.md`](docs/ROADMAP.md) ADR-001） |
+| 评论/弹幕发送 | ⏳ 待评估（需 csrf + WBI + 可能的验证码） |
 
 ## 技术栈
 
 - Kotlin 2.4.21 + Jetpack Compose（Material3），单模块 `:app`，包内分层
 - Gradle 9.9.2 / AGP 9.5.2 / compileSdk 37.2 / minSdk 26 / targetSdk 36
-- media3 1.11.1：ExoPlayer + `SimpleCache` + `CacheDataSource` + `CacheWriter`
+- media3 1.11.1：ExoPlayer + `SimpleCache` + `CacheDataSource`；预取不用 `CacheWriter`，
+  而是手写 `read` 循环逐块拷贝（便于按字节统计下载速度，见 `DownloadMeter`）
 - OkHttp 5.5.1、kotlinx-serialization 1.13.0、Coil 3.6.3、ZXing core（本地生成登录二维码）
 - 未引入 Koin / Room（首版手工 ServiceLocator + SharedPreferences，后续替换）
 - 未引入 `protobuf-javalite` / `DanmakuFlameMaster`：弹幕 protobuf 手写解码、
@@ -58,7 +63,7 @@ app/src/main/java/app/bilibilisave/
 ├── data/           BiliApi（推荐 / playurl / 扫码登录 / 弹幕段）、AccountStore
 ├── media/cache/    VodCache（SimpleCache 单例）、Prefetch*、CachedMeta(Store)、CacheSettings
 ├── di/             ServiceLocator
-└── ui/             theme / feed / player / cache（缓存管理）/ settings / login
+└── ui/             theme / feed / player / cache（缓存库）/ download（下载队列）/ settings / login
 ```
 
 ## 核心设计：推荐流自动缓存
@@ -68,7 +73,8 @@ app/src/main/java/app/bilibilisave/
    `MediaItem.setCustomCacheKey`，URL 变了也能命中旧字节。
 2. **两级，但只有预取会管理缓存**：播放只读缓存（`CacheDataSource` 不挂 `CacheDataSink`），
    预取（`PrefetchEngine`）把 video/audio 两条轨道整条下完才写 `CachedMeta`。因此缓存页里
-   每一条都一定可播放、可统计、可删除，不会再出现“播放写下的、谁也管不到的字节”。
+   每一条都一定可播放、可统计、可删除，不会再出现“播放写下的、谁也管不到的字节”。下载中
+   和排队中的视频不进缓存页，集中在独立的「下载」页（缓存页顶部的入口），可看进度与取消。
 3. **配额运行时可调**：`AdaptiveEvictor` 按访问顺序淘汰，上限从 `CacheSettings` 实时读取，
    设置页改完立即生效（不必重启）。下载中的 key 由 `VodCache.protectKey` 保护，淘汰不会
    从下载中间截断。
@@ -88,8 +94,11 @@ app/src/main/java/app/bilibilisave/
 ## 界面
 
 - **推荐**：双列信息流，点开进入播放页；卡片右上角 `⋯` 或长按卡片标记「不感兴趣」
-- **缓存**：占用进度条、待看/已看完分区（含后台待下载数、下载中可取消）、每条显示视频/评论/
-  弹幕占用、按最近或大小排序、单条删除、清空全部、点条目直接播放
+- **缓存**：只列已下载完成、可离线播放的视频；占用进度条、待看/已看完分区、每条显示视频/评论/
+  弹幕占用、按最近或大小排序、单条删除、清空全部、点条目直接播放；顶部一行入口显示下载中的
+  速度与排队数
+- **下载**：点击缓存页顶部的下载入口进入，显示当前下载标题与速度、排队序号、重试次数，可逐条
+  取消、清空队列、手动「开始下载」（自动预缓存关闭时也能用）
 - **设置**：账号（扫码登录 / 退出）、推荐流来源、预取策略、磁盘配额、不感兴趣列表管理
 
 ## 扫码登录
@@ -197,9 +206,14 @@ WBI 签名，每页 25 条），点任意投稿直接进播放页。
 
 ## 网络热切换
 
-`NetworkMonitor` 用 `registerDefaultNetworkCallback` 监听默认网络（Wi-Fi ↔ 移动网络切换也覆盖），
-暴露成 `StateFlow<Boolean>`。播放页订阅它：断网期间加载失败的简介和评论，在恢复联网后
-自动重新加载，不需要退出重进。
+系统网络回调在部分 ROM（实测 MIUI + VPN）上不可信：飞行模式下 `onLost` 不派发，
+`NET_CAPABILITY_VALIDATED` 断网时仍为 `true`。所以在线状态**以请求成败驱动**
+（`BiliHttp.await()` 的 `onFailure` → `NetworkMonitor.reportFailure()`），
+用真实 HTTP 探测确认恢复（每 2 秒一次，连续 2 次成功才翻回在线），
+再叠一个前台 10 秒心跳（否则"停在已加载的列表上断网"永远检测不到）。
+
+`NetworkMonitor` 暴露成 `StateFlow<Boolean>`。播放页订阅它：断网期间加载失败的简介和评论，
+在恢复联网后自动重新加载，不需要退出重进。
 
 ## 不感兴趣
 长按推荐卡片 → 「不感兴趣」，语义是**减少相似内容**（不是只屏蔽这一条）：
@@ -210,6 +224,14 @@ WBI 签名，每页 25 条），点任意投稿直接进播放页。
    （`reason_id=2` = 不想看此 UP 主，与 PC 网页端同一个接口），让服务端也减少推荐
 
 上报是 best-effort：失败只影响服务端偏好，本地屏蔽不受影响。设置页可查看数量并清空。
+
+## 版本与发布
+
+- 版本规则见 [`docs/VERSIONING.md`](docs/VERSIONING.md)：**0.x 阶段，MINOR 加功能并允许破坏，
+  PATCH 只修 bug**；`versionCode = major * 10000 + minor * 100 + patch`（`0.2.1` → `201`）。
+- 变更记录见 [`CHANGELOG.md`](CHANGELOG.md)（Keep a Changelog 格式，按 SemVer 分组）。
+- 路线图与决策见 [`docs/ROADMAP.md`](docs/ROADMAP.md)（含"放弃 Story 流"的 ADR-001）。
+- 最近一轮缺陷审查（63 条）见 [`docs/BUG_AUDIT_2026-12.md`](docs/BUG_AUDIT_2026-12.md)。
 
 ## 构建与安装
 
@@ -236,15 +258,18 @@ Set-Content pkg.txt 'platforms;android-37.2'
 - 1080P 以上需要登录；未登录只能拿到 720P 以下。
 - 预取按整条下载：B 站 DASH 是单文件 + SegmentBase，无法「只缓存前 30 秒」。
 - 单条 1080P 视频可能达到 200-500MB，20 分钟上限仍可能一条吃掉 1/6 配额。
-- 配额修改需重启 App 才生效。
+- 配额修改即时生效（`AdaptiveEvictor` 每次决策都读当前上限，`VodCache.updateQuota()` 立即 trim）。
 - 弹幕只渲染滚动与顶部/底部三种，高级弹幕（JSON 定位）与 BAS 弹幕跳过。
-- 未做后台播放：App 退到后台会暂停（`MediaSessionService` 在 M7）。
+- 未做后台播放：App 退到后台会暂停（`MediaSessionService` 已列入 ROADMAP M3）。
 - 未做 `gaia` 风控绕过，遇到 `-352` 明确报错而不是硬闯。
 
 ## 待办（按里程碑）
 
-- M5 竖屏 Story 流：`app.bilibili.com/x/v2/feed/index/story` + `VerticalPager`
+完整路线见 [`docs/ROADMAP.md`](docs/ROADMAP.md)，这里只列条目：
+
+- M3 画中画、后台播放（`MediaSessionService`）、连播、分P 切换
 - M3.5 预取单条体积上限、充电/电量约束
-- M6 搜索 / UP 空间 / 评论 / 动态 / 收藏历史
-- M7 画中画、后台播放（`MediaSessionService`）、投屏
-- M8 弹幕发送（`/x/v2/dm/post`，需 WBI + csrf）
+- M4 搜索 / 收藏 / 稍后再看 / 动态 / UP 空间分页 / 相关推荐
+- M5 手动下载、缓存导出导入、订阅式预取
+- M8 弹幕发送（`/x/v2/dm/post`，需 WBI + csrf，需单独评估）
+- ~~竖屏 Story 流~~（已放弃，见 ADR-001）
