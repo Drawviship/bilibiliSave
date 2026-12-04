@@ -76,5 +76,14 @@ object DanmakuStore {
     fun totalBytes(): Long =
         runCatching { dir?.listFiles()?.sumOf { it.length() } ?: 0L }.getOrDefault(0L)
 
+    /** Bytes on disk for one video's segments. */
+    fun sizeFor(cid: Long): Long {
+        val root = dir ?: return 0L
+        if (cid <= 0) return 0L
+        return runCatching {
+            root.listFiles { file -> file.name.startsWith("${cid}_") }?.sumOf { it.length() } ?: 0L
+        }.getOrDefault(0L)
+    }
+
     fun count(): Int = runCatching { dir?.listFiles()?.size ?: 0 }.getOrDefault(0)
 }

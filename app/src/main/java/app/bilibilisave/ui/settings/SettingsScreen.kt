@@ -49,6 +49,7 @@ import app.bilibilisave.media.cache.CacheSettings
 import app.bilibilisave.media.cache.DislikeStore
 import app.bilibilisave.ui.formatBytes
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -101,7 +102,7 @@ fun SettingsScreen(onOpenLogin: () -> Unit = {}) {
 
             OptionRow(
                 title = "推荐流来源",
-                subtitle = "PC 为网页端接口，移动端为 App 接口，内容与排序不同；切换后回到推荐页自动重载",
+                subtitle = "PC 为网页端接口，移动端为 App 接口，内容与排序不同；切换后回到推荐页自动重载。后台缓存从这个源的第 3 页往后自己翻，不会复制首页那几屏",
                 options = listOf("PC / 网页端", "移动端 App"),
                 selectedIndex = if (feedSource == FeedSource.PC) 0 else 1,
                 onSelect = { index ->
@@ -183,12 +184,16 @@ fun SettingsScreen(onOpenLogin: () -> Unit = {}) {
 
             OptionRow(
                 title = "缓存配额",
-                subtitle = "改动需要重启 App 生效（缓存实例在启动时创建）",
+                subtitle = "立即生效：缩小配额会马上淘汰最久未访问的缓存（缓存页按“待看”排序）",
                 options = CacheSettings.QUOTA_OPTIONS.map { "$it GB" },
                 selectedIndex = CacheSettings.QUOTA_OPTIONS.indexOf(quotaGb).coerceAtLeast(0),
                 onSelect = { index ->
                     quotaGb = CacheSettings.QUOTA_OPTIONS[index]
                     settings.quotaGb = quotaGb
+                    // Shrinking a multi-GB cache evicts entry by entry; never on the main thread.
+                    scope.launch(Dispatchers.IO) {
+                        app.bilibilisave.media.cache.VodCache.updateQuota(settings.quotaBytes)
+                    }
                 },
             )
 

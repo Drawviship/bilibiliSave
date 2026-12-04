@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.runtime.mutableIntStateOf
 import app.bilibilisave.core.model.Comment
 import app.bilibilisave.core.model.VideoDetail
+import app.bilibilisave.media.cache.CacheRetention
 import app.bilibilisave.media.cache.CommentStore
 import app.bilibilisave.media.cache.PlaybackGuard
 import androidx.compose.foundation.layout.Column
@@ -117,7 +118,13 @@ private const val BOOST_SPEED = 3f
 /** Resume only when the saved position is meaningfully into the video. */
 private const val RESUME_MIN_MS = 5000L
 
-private const val MAX_DANMAKU_SEGMENTS = 4
+private const val MAX_DANMAKU_SEGMENTS = 20
+
+/** Reply page size used when completing a thread from the player. */
+private const val REPLIES_PER_PAGE = 20
+
+/** Pages the player fetches on its own; the worker fills the rest from the background. */
+private const val MAX_UI_REPLY_PAGES = 3
 
 @OptIn(UnstableApi::class)
 @Composable
@@ -488,18 +495,44 @@ fun PlayerScreen(
         threadReplies = emptyList()
         threadLoading = true
         scope.launch {
-            withContext(Dispatchers.IO) { CommentStore.readReplies(videoKey, comment.rpid) }
-                ?.let { if (expandedThread == comment.rpid) threadReplies = it.comments }
+            // Every cached reply page, not just page 1: the prefetcher stores the whole thread,
+            // and an offline open must show all of it.
+            val cached = withContext(Dispatchers.IO) {
+                CommentStore.readAllReplies(videoKey, comment.rpid)
+            }
+            if (cached.isNotEmpty() && expandedThread == comment.rpid) threadReplies = cached
             val feed = runCatching {
                 ServiceLocator.api.commentReplies(commentOid, comment.rpid)
             }.getOrNull()
             if (feed != null) {
-                if (expandedThread == comment.rpid) threadReplies = feed.comments
+                val merged = LinkedHashMap<Long, Comment>()
+                cached.forEach { merged[it.rpid] = it }
+                feed.comments.forEach { merged[it.rpid] = it }
+                if (expandedThread == comment.rpid) threadReplies = merged.values.toList()
                 withContext(Dispatchers.IO) {
                     CommentStore.writeReplies(videoKey, comment.rpid, 1, feed.total, feed.comments)
                 }
             }
             threadLoading = false
+
+            // Quietly complete the remaining pages so the next open (often offline) is whole.
+            // Only with a network: offline each request would sit out its full timeout for nothing.
+            if (!ServiceLocator.isOnline()) return@launch
+            val pages = ((comment.count + REPLIES_PER_PAGE - 1) / REPLIES_PER_PAGE)
+                .coerceIn(1, MAX_UI_REPLY_PAGES)
+            for (page in 2..pages) {
+                val cachedPage = withContext(Dispatchers.IO) {
+                    CommentStore.hasReplies(videoKey, comment.rpid, page)
+                }
+                if (cachedPage) continue
+                val more = runCatching {
+                    ServiceLocator.api.commentReplies(commentOid, comment.rpid, page, REPLIES_PER_PAGE)
+                }.getOrNull() ?: break
+                withContext(Dispatchers.IO) {
+                    CommentStore.writeReplies(videoKey, comment.rpid, page, more.total, more.comments)
+                }
+                if (more.comments.isEmpty()) break
+            }
         }
     }
 
@@ -621,6 +654,9 @@ fun PlayerScreen(
                     upName = video.owner?.name,
                     cid = resolvedCid,
                 )
+                // Playing a cached video is a stronger signal than seeing it in the feed:
+                // retention must not release it as "unseen" while the user is watching.
+                CacheRetention.notePlayed(videoKey)
                 // Every ~30s, tell Bilibili where we are — this is what puts the video in the
                 // account's history with the right resume point.
                 heartbeatTicks[0]++

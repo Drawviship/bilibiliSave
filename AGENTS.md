@@ -51,8 +51,29 @@ ui/           feed / player / cache / history / login / space / settings
 2. **identity 统一用 `videoKey`**：`bvid ?: "av$aid"`。App 源没有 bvid，只有 aid。
 3. **完整缓存优先**：`VodCache.isFullyCached(meta)` 为真时**根本不发 playurl**，
    直接把 `CachedMeta` 拼成 MediaSource。这是"离线打开要等几秒"的修复点。
-4. 缓存配额（`CacheSettings.quotaGb`）在 `SimpleCache` 构造时固定，改配额要重启 App。
-5. **评论缓存有独立配额**（`commentCacheMb`），和视频配额分开——两者价值密度差两个数量级。
+4. **配额运行时可调**：`AdaptiveEvictor` 每次决策都读 `VodCache.maxBytesLimit`，
+   `VodCache.updateQuota()` 立即生效，不需要重启（旧实现在 `SimpleCache` 构造时固定）。
+5. **只有预取写缓存**：播放用 `CacheDataSource` 但不挂 `CacheDataSink`。每一条
+   `CachedMeta` 都是"两条轨道整条下载完成"之后才写的，所以缓存页里没有不可播放的条目。
+   想恢复"边播边缓存"必须先解决它产生的无主字节问题。
+6. **下载中的 key 必须保护**：`PrefetchEngine.prefetchOne` 在下载视频/音频前
+   `VodCache.protectKey(videoKey)`，写完 meta 后 `releaseKeys`。否则 `reconcile()`/淘汰
+   会把正在写的 key 当成无引用数据删掉，视频永远下载不完。
+7. **自洽性靠对账**：`VodCache.reconcile()` 删 0 字节 meta（连带弹幕/评论 sidecar）与
+   无引用 key，启动/Worker/缓存页定时跑；索引 `loadFailed` 时直接跳过，避免把整个缓存清空。
+8. **索引是 JSON 原子写**：`files/cached_meta.json`（tmp + rename），旧的 SharedPreferences
+   key 首次启动迁移后删除；写坏了改名 `cached_meta.corrupt.json` 隔离。
+9. **评论缓存有独立配额**（`commentCacheMb`），和视频配额分开——两者价值密度差两个数量级。
+10. **评论/弹幕缓存是"完整"语义**：楼中楼按页缓存（每次预取 6 个请求预算，后台每次补
+    10 个），弹幕最多 20 段（2 小时）。播放页 `readAllReplies` 读全部已缓存页，
+    弹幕上限两边（`PrefetchEngine.MAX_SEGMENTS` 与 `PlayerScreen.MAX_DANMAKU_SEGMENTS`）要一起改。
+11. **首页不喂缓存队列**：`ServiceLocator.observeFeedPage()` 只刷新保留时钟并确保 Worker 在跑，
+    不往队列里塞视频；缓存的**内容**永远由 `PrefetchWorker.refill()` 从 `feedSource` 的第 3 页
+    起自己翻（`REFILL_START_PAGE = 3`，包到 20 页），所以缓存里不会出现首页那几屏。
+12. **下载速度靠手动拷贝循环**：`VodCache.downloadTrack` 不再用 `CacheWriter`，而是自己
+    `CacheDataSource.read` 循环，每块调用 `DownloadMeter.onBytes`。推荐页右上角和缓存页头部
+    文案的"↓ X MB/s"都来自 `DownloadMeter`（2.5 秒滑窗，静默 2.5 秒归零）；只有视频/音频轨
+    的字节计入，评论/弹幕阶段速度显示 0 但"正在缓存"仍在。
 
 ## 踩过的坑（按踩坑代价排序）
 
@@ -104,20 +125,30 @@ ui/           feed / player / cache / history / login / space / settings
 
 一次预取原本要发 view ×1 + 评论页 ×1 + 楼中楼 ×6 = 8 个请求，Worker 一轮 4 个视频 = 32 个，
 B 站开始掐。表现：约 10% 的视频只有简介没有评论。
-现在楼中楼降到 3 个、每次间隔 400ms，并且有 `backfillComments` 每轮补 3 个缺口。
+现在预取的楼中楼请求有**总预算**（`MAX_INITIAL_REPLY_REQUESTS = 6`，按"回复数从少到多"
+排序，优先补全小楼），间隔 400ms；剩下的缺口由 `backfillComments` 每轮补
+`MAX_REPLY_BACKFILL = 10` 个请求，跨轮次把热门楼补齐。**加请求前先改预算，不要直接加循环次数。**
 
-### 7. LRU 淘汰不会清理 `CachedMetaStore`
+### 7. 淘汰器不会清理 `CachedMetaStore`
 
-Media3 淘汰 `CachedContent` 之后 meta 还在，缓存页出现一堆 0 字节的"幽灵条目"，
-而 `cacheSpace` 仍报着几 GB。实测因此堆积了 2.79 GB 不可回收数据。
-`VodCache.purgeOrphans()` 负责清理，缓存页有对应按钮。
+淘汰只删字节、不删我们的索引，缓存页会出现 0 字节的"幽灵条目"，而 `cacheSpace` 仍报着几 GB。
+实测因此堆积了 2.79 GB 不可回收数据。现在 `VodCache.reconcile()` 负责对账（旧名
+`purgeOrphans`，缓存页按钮保留），启动、Worker、缓存页每 10s 都会跑一次。
 
 ### 8. WorkManager
 
 - `ExistingWorkPolicy.APPEND_OR_REPLACE` 会继承上一次的退避时间（实测延迟 1 分 11 秒），
   排后台任务用 `REPLACE`。
+- **`retry()` 只能因为"确实还有活"才返回**。旧实现只要磁盘没到配额目标就 `retry()`，队列空
+  也一样，于是退避 30s→60s→…→15min 一路涨（`dumpsys jobscheduler` 里能看到
+  `Minimum latency: +13m`）。而唯一任务在退避等待时，`KEEP` 让之后每一次 enqueue 都变成空操作，
+  界面表现就是缓存页一列"等待下载"永远不动、下载速度也不出现。
+  现在 `PrefetchWorker` 只在 `pending > 0` 时 `retry()`，App 启动用
+  `PrefetchScheduler.ensureScheduled(force = true)`（`REPLACE`）把卡住的退避顶掉一次。
 - 播放时必须让路：`PlaybackGuard` 置位，Worker 在任务边界 `retry()` 退出。
   预取和播放抢同一条带宽 + 同一个 SimpleCache，不让路就是"前台一直缓冲中"。
+- 后台补弹幕/评论必须在**下载循环之后**跑，并带 `deadlineMillis`；放在前面会让一个 20 分钟
+  视频的 20 段弹幕把整轮 worker 时间吃光，表现同样是"队列不动"。
 
 ### 9. `playurl` 需要 cid，而空间接口不返回 cid
 

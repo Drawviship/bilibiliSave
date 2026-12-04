@@ -96,8 +96,18 @@ object CommentStore {
 
     // --- replies inside a thread ----------------------------------------------------------
 
-    fun hasReplies(key: String, root: Long, page: Int = 1): Boolean =
-        fileFor(key, "r${root}_p$page")?.exists() == true
+    /**
+     * True when this thread page holds replies.
+     *
+     * An *empty* page counts as missing: older builds stored the empty answer of a throttled
+     * reply request, and treating that as "done" kept the prefetcher (and the UI) from ever
+     * retrying the thread.
+     */
+    fun hasReplies(key: String, root: Long, page: Int = 1): Boolean {
+        val file = fileFor(key, "r${root}_p$page") ?: return false
+        if (!file.exists()) return false
+        return readFile(file)?.comments?.isNotEmpty() == true
+    }
 
     fun readReplies(key: String, root: Long, page: Int = 1): CommentFeed? =
         readFile(fileFor(key, "r${root}_p$page"))?.let { data ->
@@ -105,10 +115,39 @@ object CommentStore {
         }
 
     fun writeReplies(key: String, root: Long, page: Int, total: Int, comments: List<Comment>) {
+        // An empty reply page is not information, it is a failed request: Bilibili answers the
+        // reply endpoint with `replies: []` when it throttles us, and the root comment's `count`
+        // still says there are replies. Storing that empty page made the cache page look like the
+        // thread had nothing to show (and `readAllReplies` stopped at it), so it is dropped and
+        // the next prefetch/backfill run retries the thread.
+        if (comments.isEmpty()) return
+        // Never overwrite a good page with a thinner one: the UI re-writes page 1 after fetching,
+        // and a throttled response must not erase what offline playback already has.
+        val existing = readReplies(key, root, page)
+        if (existing != null && existing.comments.size > comments.size) return
         writeFile(
             fileFor(key, "r${root}_p$page"),
             Page(comments = comments, total = total, page = page, savedAt = now()),
         )
+    }
+
+    /**
+     * Every cached reply page of one thread, concatenated in order.
+     *
+     * The prefetcher stores all pages of a thread (up to its budget), so the UI must show all
+     * of them instead of re-reading page 1 only — otherwise a thread cached with three pages
+     * still looked like "only the first 20 replies" offline.
+     */
+    fun readAllReplies(key: String, root: Long, maxPages: Int = 20): List<Comment> {
+        val out = LinkedHashMap<Long, Comment>()
+        for (page in 1..maxPages) {
+            val file = fileFor(key, "r${root}_p$page")
+            if (file == null || !file.exists()) break
+            // An empty page in the middle is a stale failed fetch, not the end of the thread.
+            val feed = readReplies(key, root, page) ?: continue
+            feed.comments.forEach { out[it.rpid] = it }
+        }
+        return out.values.toList()
     }
 
     // --- housekeeping ---------------------------------------------------------------------
@@ -126,6 +165,15 @@ object CommentStore {
 
     fun totalBytes(): Long =
         runCatching { dir?.listFiles()?.sumOf { it.length() } ?: 0L }.getOrDefault(0L)
+
+    /** Bytes on disk for one video's description, page-1 comments and reply pages. */
+    fun sizeFor(key: String): Long {
+        val root = dir ?: return 0L
+        val prefix = "${sanitize(key)}_"
+        return runCatching {
+            root.listFiles { f -> f.name.startsWith(prefix) }?.sumOf { it.length() } ?: 0L
+        }.getOrDefault(0L)
+    }
 
     fun hasAny(key: String): Boolean {
         val root = dir ?: return false

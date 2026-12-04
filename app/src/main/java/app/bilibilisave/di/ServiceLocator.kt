@@ -9,11 +9,13 @@ import app.bilibilisave.core.net.WbiSigner
 import app.bilibilisave.core.model.FeedItem
 import app.bilibilisave.data.AccountStore
 import app.bilibilisave.data.BiliApi
+import app.bilibilisave.media.cache.CacheRetention
 import app.bilibilisave.media.cache.CacheSettings
 import app.bilibilisave.media.cache.CachedMetaStore
 import app.bilibilisave.media.cache.CommentStore
 import app.bilibilisave.media.cache.DanmakuStore
 import app.bilibilisave.media.cache.DislikeStore
+import app.bilibilisave.media.cache.PlaybackGuard
 import app.bilibilisave.media.cache.PrefetchQueue
 import app.bilibilisave.media.cache.PrefetchScheduler
 import app.bilibilisave.media.cache.VodCache
@@ -74,19 +76,52 @@ object ServiceLocator {
         }
     }
 
-    /** Queues feed items for background prefetch (WorkManager). */
-    fun submitPrefetch(items: List<FeedItem>) {
+    /**
+     * Records what the user actually sees on the 推荐 page.
+     *
+     * The feed no longer feeds the cache queue: the home stream and the cache stream are kept
+     * apart on purpose (a cached copy of what is already on screen is worth nothing). The worker
+     * pulls its own pages, so all this call does is renew the retention clock — a cached video
+     * that shows up on the feed stays, one that never shows up ages out.
+     */
+    fun observeFeedPage(items: List<FeedItem>) {
         if (!initialized) return
-        PrefetchScheduler.submit(appContext, items)
+        CacheRetention.observeFeed(items.map { it.videoKey })
+        // Browsing is a good moment to make sure the filler is alive (it may have finished a run
+        // while the cache was below its target), but it never decides *what* gets cached.
+        PrefetchScheduler.ensureScheduled(appContext)
     }
 
     /**
      * Makes sure the background filler is running. Called from Application.onCreate so caching
      * resumes on app start even when the queue is empty and the user has not refreshed yet.
+     *
+     * `force = true`: a work request that is waiting out its backoff must be replaced, otherwise
+     * the unique work stays parked (`KEEP` no-ops) and the cache queue never moves again.
      */
     fun ensureBackgroundFill() {
         if (!initialized) return
-        PrefetchScheduler.ensureScheduled(appContext)
+        PrefetchScheduler.ensureScheduled(appContext, force = true)
+    }
+
+    /**
+     * Reconciles the byte cache with [app.bilibilisave.media.cache.CachedMetaStore] in the
+     * background.
+     *
+     * The LRU evictor deletes bytes on its own, and playback streams bytes no metadata knows
+     * about. Both leave data that the cache screen cannot show or free, so a cold start is the
+     * natural point to resynchronise. Runs off the main thread and stands down while a player is
+     * open, since that is the one moment we know the cache is being written right now.
+     */
+    fun scheduleCacheMaintenance() {
+        if (!initialized) return
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            if (PlaybackGuard.isActive) return@launch
+            runCatching { VodCache.reconcile() }
+            // Retention runs after the cleanup: acting on ghost rows first keeps the ranking
+            // from counting entries whose bytes are already gone.
+            runCatching { CacheRetention.sweep(appContext) }
+        }
     }
 
     /**

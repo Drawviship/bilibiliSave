@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -50,12 +51,16 @@ import app.bilibilisave.core.model.formatDuration
 import app.bilibilisave.di.ServiceLocator
 import app.bilibilisave.media.cache.CachedMeta
 import app.bilibilisave.media.cache.CachedMetaStore
+import app.bilibilisave.media.cache.CommentStore
 import app.bilibilisave.media.cache.DanmakuStore
+import app.bilibilisave.media.cache.DownloadMeter
+import app.bilibilisave.media.cache.PrefetchJob
 import app.bilibilisave.media.cache.PrefetchQueue
 import app.bilibilisave.media.cache.VodCache
 import app.bilibilisave.media.cache.WatchHistory
 import app.bilibilisave.ui.formatBytes
 import app.bilibilisave.ui.formatDate
+import app.bilibilisave.ui.rememberDownloadSpeed
 import kotlinx.coroutines.delay
 
 /**
@@ -83,18 +88,59 @@ fun CacheManagerScreen(
     var metas by remember { mutableStateOf(CachedMetaStore.all()) }
     var totalBytes by remember { mutableLongStateOf(VodCache.sizeBytes()) }
     var queued by remember { mutableIntStateOf(PrefetchQueue.all(context).size) }
+    var jobs by remember { mutableStateOf(PrefetchQueue.all(context)) }
+    // Comment/danmaku footprint per entry, resolved off the main thread: each value is a directory
+    // listing of the sidecar stores, which is far too slow for 200+ rows on recomposition.
+    var extras by remember { mutableStateOf<Map<String, Extras>>(emptyMap()) }
+    var sidecarBytes by remember { mutableLongStateOf(0L) }
+    // Real reclaimable bytes (unreferenced keys), not "total - meta sizes": the latter counts the
+    // partial bytes of downloads in flight, which are protected and cannot be freed.
+    var reclaimable by remember { mutableLongStateOf(VodCache.reclaimableBytes()) }
 
     fun reload() {
-        metas = CachedMetaStore.all()
+        val all = CachedMetaStore.all()
+        metas = all
         totalBytes = VodCache.sizeBytes()
-        queued = PrefetchQueue.all(context).size
+        val pendingJobs = PrefetchQueue.all(context)
+        jobs = pendingJobs
+        queued = pendingJobs.size
+        reclaimable = VodCache.reclaimableBytes()
+    }
+
+    LaunchedEffect(metas) {
+        if (metas.isEmpty()) {
+            extras = emptyMap()
+            sidecarBytes = 0L
+        } else {
+            withContext(Dispatchers.IO) {
+                extras = metas.associate { meta ->
+                    meta.bvid to Extras(
+                        comments = CommentStore.sizeFor(meta.bvid),
+                        danmaku = DanmakuStore.sizeFor(meta.cid),
+                    )
+                }
+                sidecarBytes = CommentStore.totalBytes() + DanmakuStore.totalBytes()
+            }
+        }
     }
 
     // The worker writes metadata only after a video finishes, so poll while this screen is
     // visible; otherwise a video being downloaded looks like it vanished.
+    //
+    // The LRU evicts bytes behind our back and playback writes bytes no metadata references.
+    // Reconcile on entry and periodically from here so the rows on screen always match the disk:
+    // a video whose bytes are gone must not stay listed as playable, and unreachable bytes must
+    // not inflate "已用" until someone presses a cleanup button.
     LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) { VodCache.reconcile() }
+        reload()
+        var ticks = 0
         while (true) {
             delay(2000)
+            ticks++
+            if (ticks % 5 == 0) {
+                withContext(Dispatchers.IO) { VodCache.reconcile() }
+            }
             reload()
         }
     }
@@ -102,19 +148,22 @@ fun CacheManagerScreen(
     val pending = remember(metas) { metas.filterNot { WatchHistory.isCompleted(it.bvid) } }
     val watched = remember(metas) { metas.filter { WatchHistory.isCompleted(it.bvid) } }
     val quotaBytes = ServiceLocator.settings.quotaBytes
+    val downloadSpeed = rememberDownloadSpeed()
 
     val base = if (showWatched) watched else pending
     // Sizes are resolved once per data change instead of inside the comparator: sorting 100 items
     // by `metaSizeBytes` means O(n log n) Media3 index lookups per pass.
     val sizeMap = remember(metas) { metas.associate { it.bvid to VodCache.metaSizeBytes(it) } }
-    val validBytes = remember(sizeMap) { sizeMap.values.sum() }
-    val sorted = remember(base, sortBySize, sizeMap) {
-        if (sortBySize) {
-            base.sortedByDescending { sizeMap[it.bvid] ?: 0L }
-        } else {
-            base.sortedByDescending { it.savedAt }
+    val sorted = remember(base, sortBySize, sizeMap, showWatched) {
+        when {
+            sortBySize -> base.sortedByDescending { sizeMap[it.bvid] ?: 0L }
+            // 待看 is a watch-ahead queue: the video that has been sitting longest is the one to
+            // watch next, so oldest first. 已看完 is a log, so newest first.
+            showWatched -> base.sortedByDescending { it.savedAt }
+            else -> base.sortedBy { it.savedAt }
         }
     }
+    val watchedBytes = remember(watched, sizeMap) { watched.sumOf { sizeMap[it.bvid] ?: 0L } }
 
     Scaffold(
         topBar = {
@@ -146,7 +195,12 @@ fun CacheManagerScreen(
                         fontSize = 14.sp,
                     )
                     Text(
-                        text = "待看 ${pending.size} · 已看完 ${watched.size}",
+                        text = buildString {
+                            append("待看 ${pending.size} · 已看完 ${watched.size}")
+                            // What the watched pile still costs: with deleteAfterWatch off those
+                            // bytes stay on disk, and the user should see the price.
+                            if (watchedBytes > 0) append(" · ${formatBytes(watchedBytes)}")
+                        },
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 13.sp,
                     )
@@ -163,10 +217,18 @@ fun CacheManagerScreen(
                     text = buildString {
                         append("只缓存还没看过的视频；看到 90% 以上算已看")
                         if (ServiceLocator.settings.deleteAfterWatch) append("，届时自动释放磁盘")
-                        if (queued > 0) append("。后台还有 $queued 条待下载")
-                        val danmakuBytes = DanmakuStore.totalBytes()
-                        if (danmakuBytes > 0) {
-                            append("。其中弹幕 ${formatBytes(danmakuBytes)}（随视频一起离线可用）")
+                        if (downloadSpeed.active) {
+                            // The speed is the only sign of life while a video downloads: the row
+                            // itself moves from the queue to the list only when it is finished.
+                            append("。正在缓存 ${downloadSpeed.text}")
+                            DownloadMeter.currentTitle?.let { title ->
+                                append("（${title.take(18)}）")
+                            }
+                        } else if (queued > 0) {
+                            append("。后台还有 $queued 条待下载")
+                        }
+                        if (sidecarBytes > 0) {
+                            append("。评论与弹幕 ${formatBytes(sidecarBytes)}（随视频一起离线可用）")
                         }
                     },
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -200,7 +262,7 @@ fun CacheManagerScreen(
             // if/else the column collapsed to the height of its four rows and left the action
             // buttons floating in the middle of the screen.
             Box(modifier = Modifier.weight(1f)) {
-            if (sorted.isEmpty()) {
+            if (sorted.isEmpty() && jobs.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
                         text = if (showWatched) {
@@ -219,10 +281,25 @@ fun CacheManagerScreen(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    // Downloading/queued videos first: they are what the "已用" bar is about to
+                    // grow into, and the user needs a way to cancel a prefetch they no longer want.
+                    if (!showWatched) {
+                        itemsIndexed(jobs, key = { _, job -> "job_${job.bvid}" }) { index, job ->
+                            QueuedRow(
+                                job = job,
+                                position = index,
+                                onCancel = {
+                                    PrefetchQueue.remove(context, job.bvid)
+                                    reload()
+                                },
+                            )
+                        }
+                    }
                     items(sorted, key = { it.bvid }) { meta ->
                         CachedRow(
                             meta = meta,
                             watched = showWatched,
+                            extras = extras[meta.bvid],
                             onClick = { onOpenVideo(meta) },
                             onDelete = {
                                 VodCache.removeCached(meta)
@@ -245,9 +322,10 @@ fun CacheManagerScreen(
                 Text("清空全部缓存", color = MaterialTheme.colorScheme.error)
             }
 
-            // Reclaims data the cache page cannot reach: entries whose bytes the LRU evicted,
-            // and keys no cache entry points at.
-            if (validBytes < totalBytes - 64L * 1024 * 1024) {
+            // Reclaims data the cache page cannot reach: entries whose bytes the evictor removed,
+            // and keys no cache entry points at. Downloads in flight are protected, so they are
+            // not counted here — the hint only appears when there is something to free.
+            if (reclaimable > 8L * 1024 * 1024) {
                 TextButton(
                     onClick = {
                         scope.launch {
@@ -260,7 +338,7 @@ fun CacheManagerScreen(
                         .padding(bottom = 4.dp),
                 ) {
                     Text(
-                        "清理失效数据（可释放 ${formatBytes(totalBytes - validBytes)}）",
+                        "清理失效数据（可释放 ${formatBytes(reclaimable)}）",
                         color = MaterialTheme.colorScheme.primary,
                     )
                 }
@@ -293,6 +371,7 @@ fun CacheManagerScreen(
 private fun CachedRow(
     meta: CachedMeta,
     watched: Boolean,
+    extras: Extras?,
     onClick: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -347,6 +426,10 @@ private fun CachedRow(
                     append(formatBytes(size))
                     if (meta.duration > 0) append(" · ").append(formatDuration(meta.duration))
                     if (meta.height > 0) append(" · ").append("${meta.height}p")
+                    if (extras != null) {
+                        if (extras.comments > 0) append(" · 评论 ").append(formatBytes(extras.comments))
+                        if (extras.danmaku > 0) append(" · 弹幕 ").append(formatBytes(extras.danmaku))
+                    }
                 },
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontSize = 11.sp,
@@ -360,6 +443,73 @@ private fun CachedRow(
         }
         TextButton(onClick = onDelete) {
             Text("删除", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+        }
+    }
+}
+
+/** Sidecar (comment + danmaku) footprint of one cached video. */
+private data class Extras(val comments: Long, val danmaku: Long)
+
+/**
+ * A queued/being-downloaded video. It has no bytes yet, so the row shows the queue position
+ * rather than a size, and offers a cancel action that removes it from the work queue.
+ */
+@Composable
+private fun QueuedRow(
+    job: PrefetchJob,
+    position: Int,
+    onCancel: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(width = 120.dp, height = 68.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+            contentAlignment = Alignment.Center,
+        ) {
+            AsyncImage(
+                model = job.cover,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 10.dp),
+        ) {
+            Text(
+                text = job.title.orEmpty(),
+                color = MaterialTheme.colorScheme.onBackground,
+                fontSize = 13.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = buildString {
+                    if (job.attempts > 0) {
+                        append("重试中（第 ").append(job.attempts + 1).append(" 次）")
+                    } else {
+                        append("等待下载")
+                    }
+                    append(" · 第 ").append(position + 1).append(" 位")
+                    if (job.duration > 0) append(" · ").append(formatDuration(job.duration))
+                },
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+        TextButton(onClick = onCancel) {
+            Text("取消", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
         }
     }
 }

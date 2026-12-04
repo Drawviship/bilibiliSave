@@ -23,6 +23,8 @@ data class PrefetchJob(
     val enqueuedAt: Long = 0,
     /** Which feed produced this job; the queue is reset when the feed source changes. */
     val source: String = "pc",
+    /** Failed attempts so far; a job is retried a couple of times before it is dropped. */
+    val attempts: Int = 0,
 )
 
 object PrefetchQueue {
@@ -35,6 +37,12 @@ object PrefetchQueue {
      * the queue grows unbounded and the worker ends up downloading far more than "the next few".
      */
     private const val MAX_SIZE = 20
+
+    /** Total tries per video: the first attempt plus two re-queues. */
+    private const val MAX_ATTEMPTS = 2
+
+    /** Re-queued jobs go behind everything that has not failed yet. */
+    private const val PRIORITY_PENALTY = 1000
 
     @Volatile
     private var loaded = false
@@ -102,7 +110,7 @@ object PrefetchQueue {
                     skipQueued++
                     return@forEachIndexed
                 }
-                if (CachedMetaStore.get(key) != null) {
+                if (CachedMetaStore.get(key)?.let { VodCache.isFullyCached(it) } == true) {
                     skipCached++
                     return@forEachIndexed
                 }
@@ -154,6 +162,33 @@ object PrefetchQueue {
         persist(context)
     }
 
+    /**
+     * Puts a failed job back at the end of the queue.
+     *
+     * `next()` removes a job as soon as it is handed out, so without this a throttled or flaky
+     * download would vanish from the queue and the cache screen's "等待下载" row would simply
+     * disappear without ever being cached. Bounded by [MAX_ATTEMPTS] so one dead video cannot
+     * loop forever.
+     *
+     * @return true when the job was re-queued, false when it was given up on.
+     */
+    @Synchronized
+    fun requeue(context: Context, job: PrefetchJob, reason: String): Boolean {
+        init(context)
+        failed[job.bvid] = reason
+        if (job.attempts >= MAX_ATTEMPTS) {
+            pending.remove(job.bvid)
+            persist(context)
+            return false
+        }
+        pending[job.bvid] = job.copy(
+            attempts = job.attempts + 1,
+            priority = job.priority + PRIORITY_PENALTY,
+        )
+        persist(context)
+        return true
+    }
+
     fun pendingCount(context: Context): Int {
         init(context)
         return pending.size
@@ -162,6 +197,15 @@ object PrefetchQueue {
     fun all(context: Context): List<PrefetchJob> {
         init(context)
         return pending.values.sortedBy { it.priority }
+    }
+
+    /** Drops one queued job (user cancelled it from the cache screen). */
+    @Synchronized
+    fun remove(context: Context, bvid: String): Boolean {
+        init(context)
+        val removed = pending.remove(bvid) != null
+        if (removed) persist(context)
+        return removed
     }
 
     fun clear(context: Context) {

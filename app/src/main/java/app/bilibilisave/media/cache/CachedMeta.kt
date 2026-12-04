@@ -1,9 +1,13 @@
 package app.bilibilisave.media.cache
 
 import android.content.Context
-import android.content.SharedPreferences
+import android.util.Log
 import app.bilibilisave.core.net.BiliJson
 import kotlinx.serialization.Serializable
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Playback metadata for an already-cached video.
@@ -32,61 +36,208 @@ data class CachedMeta(
     val qualityId: Int = 0,
     val height: Int = 0,
     val savedAt: Long = 0,
+    /**
+     * Last time this video was observed in the recommendation feed (or played).
+     *
+     * The cache exists to serve the *current* feed: a video that slid off the feed is very
+     * unlikely to be opened from there again, so its value decays with time since [lastSeenAt]
+     * rather than with its download age.
+     */
+    val lastSeenAt: Long = 0,
+    /** Consecutive feed refreshes in which this video did not appear. */
+    val missStreak: Int = 0,
 )
 
+/**
+ * Durable index of cached videos.
+ *
+ * Stored as one JSON file (`files/cached_meta.json`) instead of a `SharedPreferences` string:
+ * the index is written on every prefetch finish and comment backfill, and a multi-hundred-entry
+ * blob in prefs was rewritten in full and applied asynchronously with no ordering guarantee
+ * against process death. Writes here go through a single writer thread and land atomically
+ * (`tmp` + rename), so a crash can never leave a truncated index.
+ */
 object CachedMetaStore {
 
-    private const val KEY = "cached_meta_v1"
+    private const val FILE_NAME = "cached_meta.json"
+    private const val LEGACY_PREFS = "bili_cache_meta"
+    private const val LEGACY_KEY = "cached_meta_v1"
+    private const val TAG = "CachedMetaStore"
 
     @Volatile
-    private var prefs: SharedPreferences? = null
+    private var file: File? = null
 
-    private val cache = java.util.concurrent.ConcurrentHashMap<String, CachedMeta>()
+    /**
+     * True when the persisted index existed but could not be parsed.
+     *
+     * In that state the in-memory map is empty while the disk cache still holds gigabytes. Any
+     * garbage collection that trusts this empty map would wipe every cached video, so callers
+     * must treat the index as unknown rather than as "no entries".
+     */
+    @Volatile
+    var loadFailed: Boolean = false
+        private set
+
+    /**
+     * True when the index file existed when [init] ran.
+     *
+     * A *missing* index next to a full byte cache is much more likely to be a lost file than
+     * "nothing is cached". [VodCache.reconcile] uses this to refuse the mass deletion that would
+     * otherwise throw away the only copy of every offline video.
+     */
+    @Volatile
+    var filePresent: Boolean = false
+        private set
+
+    private val cache = ConcurrentHashMap<String, CachedMeta>()
+
+    private val writer = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "cached-meta-writer").apply { isDaemon = true }
+    }
+    private val writeScheduled = AtomicBoolean(false)
 
     @Synchronized
     fun init(context: Context) {
-        if (prefs != null) return
-        val p = context.getSharedPreferences("bili_cache_meta", Context.MODE_PRIVATE)
-        prefs = p
-        p.getString(KEY, null)?.let { raw ->
-            runCatching {
+        if (file != null) return
+        val target = File(context.filesDir, FILE_NAME)
+        file = target
+        filePresent = target.exists()
+
+        val raw = if (target.exists()) {
+            runCatching { target.readText() }.getOrNull()
+        } else {
+            null
+        }
+
+        if (raw == null && target.exists()) {
+            // Exists but unreadable (0 bytes after a crash, or a permission problem).
+            loadFailed = true
+            Log.w(TAG, "cached metadata file unreadable: ${target.absolutePath}")
+            quarantine(target)
+        } else if (raw != null) {
+            val decoded = runCatching {
                 BiliJson.decodeFromString<Map<String, CachedMeta>>(raw)
-            }.getOrNull()?.let(cache::putAll)
+            }
+            decoded.onFailure {
+                loadFailed = true
+                Log.w(TAG, "cached metadata is corrupt; keeping it aside", it)
+                quarantine(target)
+            }
+            decoded.getOrNull()?.let { cache.putAll(it) }
+        } else {
+            migrateLegacy(context)
+        }
+
+        // Rows written before `lastSeenAt` existed must not look infinitely stale.
+        Log.i(TAG, "index loaded: ${cache.size} entries (filePresent=$filePresent, loadFailed=$loadFailed)")
+        var migrated = false
+        cache.replaceAll { _, meta ->
+            if (meta.lastSeenAt <= 0L && meta.savedAt > 0L) {
+                migrated = true
+                meta.copy(lastSeenAt = meta.savedAt)
+            } else {
+                meta
+            }
+        }
+        if (migrated) persistNow()
+    }
+
+    private fun migrateLegacy(context: Context) {
+        val prefs = context.getSharedPreferences(LEGACY_PREFS, Context.MODE_PRIVATE)
+        val raw = prefs.getString(LEGACY_KEY, null) ?: return
+        val decoded = runCatching {
+            BiliJson.decodeFromString<Map<String, CachedMeta>>(raw)
+        }.getOrNull()
+        if (decoded == null) {
+            loadFailed = true
+            Log.w(TAG, "legacy metadata is corrupt; refusing to garbage-collect")
+            return
+        }
+        cache.putAll(decoded)
+        persistNow()
+        if (file?.exists() == true) {
+            prefs.edit().remove(LEGACY_KEY).apply()
+        }
+    }
+
+    /** Renames an unreadable index so nothing overwrites it before the user can salvage it. */
+    private fun quarantine(target: File) {
+        runCatching {
+            val broken = File(target.parentFile, "cached_meta.corrupt.json")
+            target.renameTo(broken)
         }
     }
 
     fun save(meta: CachedMeta) {
         cache[meta.bvid] = meta
-        persist()
+        scheduleWrite()
     }
 
     fun get(bvid: String): CachedMeta? = cache[bvid]
 
+    /**
+     * Rewrites one row, e.g. to bump [CachedMeta.lastSeenAt] when the feed still contains it.
+     *
+     * No-op when the row is gone, so a concurrent delete always wins.
+     */
+    fun touch(bvid: String, transform: (CachedMeta) -> CachedMeta) {
+        val existing = cache[bvid] ?: return
+        val updated = transform(existing)
+        if (updated == existing) return
+        cache[bvid] = updated
+        scheduleWrite()
+    }
+
     /** Backfills fields discovered after the initial save (currently the aid). */
     fun updateAid(bvid: String, aid: Long) {
-        val existing = cache[bvid] ?: return
-        if (aid <= 0 || existing.aid == aid) return
-        cache[bvid] = existing.copy(aid = aid)
-        persist()
+        if (aid <= 0) return
+        touch(bvid) { it.copy(aid = aid) }
     }
 
     fun all(): List<CachedMeta> = cache.values.sortedByDescending { it.savedAt }
 
+    fun size(): Int = cache.size
+
     fun remove(bvid: String) {
-        cache.remove(bvid)
-        persist()
+        if (cache.remove(bvid) != null) scheduleWrite()
     }
 
     fun clear() {
         cache.clear()
-        prefs?.edit()?.remove(KEY)?.apply()
+        scheduleWrite()
     }
 
     fun totalBytes(): Long = VodCache.sizeBytes()
 
-    private fun persist() {
-        val p = prefs ?: return
+    /**
+     * Coalesces bursts of mutations into one file write.
+     *
+     * The worker prefetches several videos per run and each finish saves a row; without
+     * coalescing that is one full-file rewrite (hundreds of KB) per video, all serialized.
+     */
+    private fun scheduleWrite() {
+        if (!writeScheduled.compareAndSet(false, true)) return
+        writer.execute {
+            try {
+                persistNow()
+            } finally {
+                writeScheduled.set(false)
+            }
+        }
+    }
+
+    /** Writes the current index, replacing the old file atomically. */
+    private fun persistNow() {
+        val target = file ?: return
         val raw = runCatching { BiliJson.encodeToString(cache.toMap()) }.getOrNull() ?: return
-        p.edit().putString(KEY, raw).apply()
+        val tmp = File(target.parentFile, "$FILE_NAME.tmp")
+        runCatching {
+            tmp.writeText(raw)
+            if (!tmp.renameTo(target)) {
+                // Some volumes refuse rename over an existing file; fall back to a copy.
+                target.writeText(raw)
+                tmp.delete()
+            }
+        }.onFailure { Log.w(TAG, "failed to persist cached metadata", it) }
     }
 }

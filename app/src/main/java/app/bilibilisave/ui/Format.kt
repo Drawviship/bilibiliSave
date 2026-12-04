@@ -17,6 +17,18 @@ fun formatBytes(bytes: Long): String {
     }
 }
 
+/** Transfer rate, e.g. `3.2 MB/s`. Zero collapses to an empty string so callers can hide it. */
+fun formatSpeed(bytesPerSecond: Long): String {
+    if (bytesPerSecond <= 0) return ""
+    val mb = 1024.0 * 1024
+    val kb = 1024.0
+    return when {
+        bytesPerSecond >= mb -> "%.1f MB/s".format(bytesPerSecond / mb)
+        bytesPerSecond >= kb -> "%.0f KB/s".format(bytesPerSecond / kb)
+        else -> "$bytesPerSecond B/s"
+    }
+}
+
 private val dateFormat = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
 
 fun formatDate(epochMillis: Long): String =

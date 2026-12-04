@@ -6,8 +6,8 @@ import android.content.SharedPreferences
 /**
  * User-tunable prefetch policy.
  *
- * Quota changes need a cache rebuild (`SimpleCache` sizing is fixed at construction), so the
- * value is applied on next app start and the settings screen says so explicitly.
+ * The quota is read live by [AdaptiveEvictor] on every eviction decision, so
+ * [VodCache.updateQuota] applies a change immediately (see the settings screen).
  */
 class CacheSettings private constructor(private val prefs: SharedPreferences) {
 

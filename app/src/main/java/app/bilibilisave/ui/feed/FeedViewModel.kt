@@ -140,7 +140,7 @@ class FeedViewModel : ViewModel() {
                         endReached = visible.isEmpty(),
                     )
                 }
-                ServiceLocator.submitPrefetch(visible)
+                ServiceLocator.observeFeedPage(visible)
             }.onFailure { error ->
                 val cached = CachedMetaStore.all().map { it.toFeedItem() }
                 _state.update {
@@ -180,7 +180,7 @@ class FeedViewModel : ViewModel() {
                             endReached = visible.isEmpty(),
                         )
                     }
-                    ServiceLocator.submitPrefetch(visible)
+                    ServiceLocator.observeFeedPage(visible)
                 }
                 .onFailure { error ->
                     _state.update { it.copy(isLoadingMore = false, error = error.toUserMessage()) }

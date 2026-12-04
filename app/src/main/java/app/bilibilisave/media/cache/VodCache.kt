@@ -1,15 +1,14 @@
 package app.bilibilisave.media.cache
 
 import android.content.Context
+import android.util.Log
 import androidx.annotation.OptIn
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSource
-import androidx.media3.datasource.cache.CacheDataSink
 import androidx.media3.datasource.cache.CacheDataSource
-import androidx.media3.datasource.cache.CacheWriter
-import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.source.MediaSource
@@ -21,6 +20,7 @@ import app.bilibilisave.core.model.PlayInfo
 import app.bilibilisave.core.net.BiliConstants
 import okhttp3.OkHttpClient
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Process-wide media cache.
@@ -36,6 +36,10 @@ import java.io.File
 object VodCache {
 
     private const val DIR_NAME = "vod_cache"
+    private const val TAG = "VodCache"
+
+    /** Used only before [CacheSettings] is available; the real quota comes from [init]. */
+    private val DEFAULT_MAX_BYTES = 3L * 1024 * 1024 * 1024
 
     @Volatile
     private var initialized = false
@@ -43,19 +47,48 @@ object VodCache {
     lateinit var cache: SimpleCache
         private set
 
+    /**
+     * Live quota, read by [AdaptiveEvictor] on every decision so changes apply immediately.
+     */
+    @Volatile
+    private var maxBytesLimit: Long = DEFAULT_MAX_BYTES
+
+    private lateinit var evictor: AdaptiveEvictor
+
     fun init(context: Context, maxBytes: Long = DEFAULT_MAX_BYTES) {
         if (initialized) return
         synchronized(this) {
             if (initialized) return
+            maxBytesLimit = maxBytes
             val dir = File(context.filesDir, DIR_NAME)
             if (!dir.exists()) dir.mkdirs()
+            evictor = AdaptiveEvictor(
+                maxBytesProvider = { maxBytesLimit },
+                isProtected = { key -> activeKeys.contains(key) },
+            )
             cache = SimpleCache(
                 dir,
-                LeastRecentlyUsedCacheEvictor(maxBytes),
+                evictor,
                 StandaloneDatabaseProvider(context),
             )
             initialized = true
         }
+        // A cache that was filled under a larger quota must shrink when the app restarts with a
+        // smaller one; nothing else triggers the evictor until the next write.
+        evictor.trim(cache)
+    }
+
+    /**
+     * Applies a new disk quota without restarting.
+     *
+     * Blocking: shrinking a full 10 GB cache evicts entries one by one, so call this off the main
+     * thread.
+     */
+    fun updateQuota(maxBytes: Long) {
+        if (!initialized) return
+        maxBytesLimit = maxBytes
+        evictor.trim(cache)
+        Log.i(TAG, "quota applied: ${maxBytes / 1024 / 1024}MB, now ${sizeBytes() / 1024 / 1024}MB")
     }
 
     fun isInitialized(): Boolean = initialized
@@ -108,10 +141,8 @@ object VodCache {
     /** Deletes a single cached video and its metadata. */
     fun removeCached(meta: CachedMeta) {
         listOfNotNull(meta.videoKey, meta.audioKey).forEach { remove(it) }
-        CachedMetaStore.remove(meta.bvid)
         // Danmaku and comments are part of "the video" for the user, so they go with it.
-        DanmakuStore.removeFor(meta.cid)
-        CommentStore.removeFor(meta.bvid)
+        forgetEntry(meta)
     }
 
     /** Deletes every cached byte and all metadata. */
@@ -141,18 +172,19 @@ object VodCache {
             )
 
     /**
-     * Data source used by the player: reads from cache, fills the cache while streaming and
-     * falls back to the network when a range is missing.
+     * Data source used by the player: reads from cache, falls back to the network when a range is
+     * missing. It never writes.
+     *
+     * Playback used to fill the same `SimpleCache` while streaming. Those bytes had no metadata,
+     * so the cache screen could neither show nor delete them, yet they counted against the quota
+     * and pushed out real prefetched videos — 2.75 GB of the 10 GB cache was unaccounted for.
+     * The prefetcher is now the only writer, which keeps "what is on disk" equal to "what the
+     * cache page lists".
      */
     fun playingDataSourceFactory(client: OkHttpClient): CacheDataSource.Factory =
         CacheDataSource.Factory()
             .setCache(cache)
             .setUpstreamDataSourceFactory(upstreamFactory(client))
-            .setCacheWriteDataSinkFactory(
-                CacheDataSink.Factory()
-                    .setCache(cache)
-                    .setFragmentSize(CacheDataSink.DEFAULT_FRAGMENT_SIZE),
-            )
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
     /** Builds the playable source, routing both tracks through the cache. */
@@ -204,9 +236,21 @@ object VodCache {
         }
     }
 
-    /** Blocking full-track download used by the prefetcher. */
-    fun downloadTrack(client: OkHttpClient, url: String, key: String) {
-        val cacheDataSource = CacheDataSource.Factory()
+    /**
+     * Blocking full-track download used by the prefetcher.
+     *
+     * Bytes are copied by hand instead of through `CacheWriter` only to have a per-chunk hook:
+     * [onBytes] is what [DownloadMeter] turns into the "下载速度" shown on the feed and cache
+     * screens. The data source still writes into the same `SimpleCache`, so the file ends up
+     * identical to a `CacheWriter` download.
+     */
+    fun downloadTrack(
+        client: OkHttpClient,
+        url: String,
+        key: String,
+        onBytes: ((Int) -> Unit)? = null,
+    ) {
+        val dataSource = CacheDataSource.Factory()
             .setCache(cache)
             .setUpstreamDataSourceFactory(upstreamFactory(client))
             .setFlags(CacheDataSource.FLAG_BLOCK_ON_CACHE)
@@ -215,46 +259,155 @@ object VodCache {
             .setUri(url)
             .setKey(key)
             .build()
-        CacheWriter(cacheDataSource, spec, ByteArray(64 * 1024), null).cache()
+        dataSource.open(spec)
+        try {
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = dataSource.read(buffer, 0, buffer.size)
+                if (read == C.RESULT_END_OF_INPUT) break
+                if (read > 0) onBytes?.invoke(read)
+            }
+        } finally {
+            runCatching { dataSource.close() }
+        }
+    }
+
+    /**
+     * Marks [key] as belonging to an in-flight prefetch job.
+     *
+     * Protection has to span the *whole* job, not one track: after the video track finishes and
+     * before its metadata row is written, the key is still unreferenced. A concurrent [reconcile]
+     * would classify those bytes as an orphan and delete them mid-job.
+     */
+    fun protectKey(key: String) {
+        activeKeys.add(key)
+    }
+
+    fun releaseKeys(keys: Collection<String>) {
+        activeKeys.removeAll(keys.toSet())
+    }
+
+    /**
+     * Keys currently being written by [downloadTrack]. Never garbage-collected by [reconcile].
+     */
+    private val activeKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /**
+     * Result of one consistency pass. `removedEntries` counts metadata rows that lost their bytes,
+     * `removedKeys` counts cache keys no metadata row points at.
+     */
+    data class Maintenance(
+        val removedEntries: Int = 0,
+        val removedKeys: Int = 0,
+        val freedBytes: Long = 0,
+    ) {
+        val changed: Boolean get() = removedEntries > 0 || removedKeys > 0
+    }
+
+    /**
+     * Brings the byte cache and [CachedMetaStore] back into agreement.
+     *
+     * The evictor ([AdaptiveEvictor]) deletes bytes without telling anyone, and an interrupted
+     * download leaves partial tracks behind. Both leave data the cache page can never show or
+     * free: metadata whose tracks are gone, and whole tracks no metadata references. This pass
+     * removes both, and with them the danmaku/comment sidecars of dead entries, so the number on
+     * the cache screen matches what is actually on disk.
+     *
+     * Safe to call repeatedly; cheap enough for app start and a periodic UI refresh. Never touches
+     * a key that is being downloaded right now.
+     */
+    fun reconcile(): Maintenance {
+        if (!initialized) return Maintenance()
+        // An unparsable index looks exactly like "nothing is cached", so deleting unreferenced
+        // keys here would throw away every byte on disk. Leave the data alone instead.
+        if (CachedMetaStore.loadFailed) {
+            Log.w(TAG, "reconcile skipped: cached metadata index is unreadable")
+            return Maintenance()
+        }
+
+        var removedEntries = 0
+        var removedKeys = 0
+        var freed = 0L
+
+        // 1. Metadata whose bytes are gone (evicted, or removed behind our back).
+        //    The sidecars go with the entry, otherwise danmaku/comment files outlive the video
+        //    forever — their directories have no other owner-based cleanup.
+        for (meta in CachedMetaStore.all()) {
+            val videoBytes = cachedBytes(meta.videoKey)
+            val audioBytes = meta.audioKey?.let { cachedBytes(it) } ?: 0L
+            if (videoBytes == 0L && audioBytes == 0L) {
+                forgetEntry(meta)
+                removedEntries++
+            }
+        }
+
+        // 2. Keys no surviving metadata row references — an interrupted download, or bytes written
+        //    by a build that cached during playback.
+        //
+        //    Guarded: when the index file is *missing* (not corrupt) the in-memory map is empty
+        //    while the byte cache may hold gigabytes. Treating that as "nothing is referenced"
+        //    would delete every offline video in one pass, so the keys are left alone; cache keys
+        //    are stable, so a later prefetch of the same video reuses the bytes.
+        if (!CachedMetaStore.filePresent && CachedMetaStore.size() == 0) {
+            Log.w(TAG, "reconcile: index file missing, keeping ${cache.cacheSpace / 1024 / 1024}MB")
+            return Maintenance(removedEntries, 0, 0)
+        }
+        val referenced = CachedMetaStore.all()
+            .flatMap { listOfNotNull(it.videoKey, it.audioKey) }
+            .toSet() + activeKeys
+        val keys = runCatching { cache.keys.toList() }.getOrDefault(emptyList())
+        for (key in keys) {
+            if (key in referenced) continue
+            freed += cachedBytes(key)
+            remove(key)
+            removedKeys++
+        }
+
+        if (removedEntries > 0 || removedKeys > 0) {
+            Log.i(
+                TAG,
+                "reconcile: entries=$removedEntries keys=$removedKeys freed=${freed / 1024 / 1024}MB",
+            )
+        }
+        return Maintenance(removedEntries, removedKeys, freed)
+    }
+
+    /** Drops one entry's metadata and every sidecar file keyed off it. */
+    private fun forgetEntry(meta: CachedMeta) {
+        CachedMetaStore.remove(meta.bvid)
+        DanmakuStore.removeFor(meta.cid)
+        CommentStore.removeFor(meta.bvid)
     }
 
     /**
      * Drops data that no longer belongs to a cache entry.
      *
-     * Two kinds accumulate: cache keys whose metadata was removed (deleted from the manager
-     * while the bytes were still being written), and metadata whose bytes the LRU evicted. Both
-     * leave the cache page showing entries that no longer occupy disk while `cacheSpace` keeps
-     * reporting gigabytes that can never be reclaimed from the UI.
-     *
      * @return (entries removed, bytes freed by key deletion)
      */
     fun purgeOrphans(): Pair<Int, Long> {
-        if (!initialized) return 0 to 0L
-        var removed = 0
-        var freed = 0L
+        val result = reconcile()
+        return (result.removedEntries + result.removedKeys) to result.freedBytes
+    }
 
-        // 1. Metadata whose bytes are gone (evicted or removed behind our back).
-        for (meta in CachedMetaStore.all()) {
-            val videoBytes = cachedBytes(meta.videoKey)
-            val audioBytes = meta.audioKey?.let { cachedBytes(it) } ?: 0L
-            if (videoBytes == 0L && audioBytes == 0L) {
-                CachedMetaStore.remove(meta.bvid)
-                removed++
-            }
-        }
-
-        // 2. Cache keys that no metadata points at any more.
+    /**
+     * Bytes [reconcile] would free right now.
+     *
+     * The cache page used to subtract the metadata sizes from [sizeBytes], which counts the
+     * partial bytes of a download in flight and offered to "free" data that is protected and
+     * therefore not removable — the number only ever looked wrong. This walks the real keys.
+     */
+    fun reclaimableBytes(): Long {
+        if (!initialized) return 0
         val referenced = CachedMetaStore.all()
             .flatMap { listOfNotNull(it.videoKey, it.audioKey) }
-            .toSet()
-        runCatching {
-            cache.keys.filterNot { it in referenced }.forEach { key ->
-                freed += cachedBytes(key)
-                remove(key)
-                removed++
-            }
+            .toSet() + activeKeys
+        val keys = runCatching { cache.keys.toList() }.getOrDefault(emptyList())
+        var bytes = 0L
+        for (key in keys) {
+            if (key in referenced) continue
+            bytes += cachedBytes(key)
         }
-        return removed to freed
+        return bytes
     }
 
     fun pickVideo(info: PlayInfo): DashVideo? {
@@ -269,6 +422,4 @@ object VodCache {
         info.dash?.audio.orEmpty().filter { it.url.isNotBlank() }.maxByOrNull { it.id }
 
     private const val CODEC_AVC = 7
-
-    private val DEFAULT_MAX_BYTES = 3L * 1024 * 1024 * 1024
 }

@@ -69,6 +69,7 @@ import app.bilibilisave.core.model.FeedItem
 import app.bilibilisave.core.model.FeedSource
 import app.bilibilisave.core.model.formatCount
 import app.bilibilisave.core.model.formatDuration
+import app.bilibilisave.ui.DownloadSpeedBadge
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -130,6 +131,10 @@ fun FeedScreen(
                     containerColor = MaterialTheme.colorScheme.background,
                     titleContentColor = MaterialTheme.colorScheme.onBackground,
                 ),
+                actions = {
+                    // Only visible while the prefetcher is actually writing bytes.
+                    DownloadSpeedBadge(modifier = Modifier.padding(end = 12.dp))
+                },
             )
         },
     ) { innerPadding ->

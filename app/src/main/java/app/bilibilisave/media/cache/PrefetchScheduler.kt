@@ -10,11 +10,12 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
-import app.bilibilisave.core.model.FeedItem
 import java.util.concurrent.TimeUnit
 
 /**
- * Entry point for the recommendation-driven cache. Called from the feed after every page load.
+ * Entry point for the background cache. Called on app start and whenever the user browses the
+ * feed — but the *content* is always chosen by [PrefetchWorker] from its own feed cursor, never
+ * handed over by the 推荐 page: a cached copy of the cards already on screen is worthless.
  *
  * The actual download runs in [PrefetchWorker] so it survives the UI process and respects
  * network constraints (unmetered only when the user asks for it).
@@ -28,47 +29,40 @@ object PrefetchScheduler {
     /** Stop background filling at this fraction of the quota. */
     private const val FILL_RATIO = 0.9
 
-    fun submit(context: Context, items: List<FeedItem>) {
+    /**
+     * Starts background filling if it is not already scheduled.
+     *
+     * @param force replace a work request that is currently waiting out a backoff. WorkManager
+     *   keeps the delay of the *existing* request, so after one run has been retried a few times
+     *   the unique work parks for minutes (`Minimum latency: +13m` in `dumpsys jobscheduler`) and
+     *   `KEEP` makes every later enqueue a no-op — the queue then looks frozen. App start uses
+     *   `force = true` to break out of that state once per process.
+     */
+    fun ensureScheduled(context: Context, force: Boolean = false) {
         if (!VodCache.isInitialized()) return
         val settings = CacheSettings.get(context)
-        if (!settings.autoPrefetch) {
-            Log.i(TAG, "auto prefetch disabled")
-            return
-        }
-        PrefetchQueue.submit(
-            context = context,
-            items = items,
-            limit = settings.prefetchCount,
-            maxDurationSeconds = settings.maxDurationMinutes * 60L,
-            source = settings.feedSource.storageValue,
-        )
-        val queued = PrefetchQueue.pendingCount(context)
-        val underQuota = VodCache.sizeBytes() < settings.quotaBytes * FILL_RATIO
-        Log.i(TAG, "queued=$queued underQuota=$underQuota")
-        // Schedule even with an empty queue: the worker refills from the feed itself while the
-        // disk quota is not yet near full.
-        if (queued > 0 || underQuota) schedule(context, settings.wifiOnly)
-    }
-
-    /** Starts background filling if it is not already scheduled. */
-    fun ensureScheduled(context: Context) {
-        if (!VodCache.isInitialized()) return
-        val settings = CacheSettings.get(context)
+        if (!settings.autoPrefetch) return
         if (VodCache.sizeBytes() >= settings.quotaBytes * FILL_RATIO) return
-        WorkManager.getInstance(context).enqueueUniqueWork(
-            WORK_NAME,
-            ExistingWorkPolicy.KEEP,
-            buildRequest(settings.wifiOnly),
-        )
+        enqueue(context, settings.wifiOnly, force)
     }
 
-    /** Schedules (or replaces) the background worker. */
-    fun schedule(context: Context, wifiOnly: Boolean = CacheSettings.get(context).wifiOnly) {
+    /**
+     * Schedules the background worker if it is not already queued.
+     *
+     * `KEEP`, not `REPLACE`: the app nudges this on start and on every feed page load, and
+     * replacing the unique work cancels the download that is running right now — the log showed
+     * the worker being interrupted and restarted once per page, so no video ever finished. The
+     * worker re-reads [PrefetchQueue] between iterations, so work queued while it runs is picked
+     * up anyway. A finished unique work is no longer enqueued, so `KEEP` still starts a fresh run.
+     */
+    fun schedule(context: Context, wifiOnly: Boolean = CacheSettings.get(context).wifiOnly) =
+        enqueue(context, wifiOnly)
+
+    private fun enqueue(context: Context, wifiOnly: Boolean, force: Boolean = false) {
+        Log.i(TAG, "enqueue prefetch (wifiOnly=$wifiOnly force=$force)")
         WorkManager.getInstance(context).enqueueUniqueWork(
             WORK_NAME,
-            // REPLACE, not APPEND_OR_REPLACE: appending inherits the previous chain's
-            // exponential backoff, which pushed new queue items minutes into the future.
-            ExistingWorkPolicy.REPLACE,
+            if (force) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
             buildRequest(wifiOnly),
         )
     }

@@ -454,17 +454,27 @@ private fun CommentRow(
             }
 
             if (threadExpanded) {
-                if (threadLoading) {
+                // Cached replies render immediately; the network refresh (or its failure, which can
+                // take half a minute offline) must not hide what is already on disk.
+                threadReplies.forEach { reply ->
+                    ThreadReplyRow(reply)
+                }
+                if (threadLoading && threadReplies.isEmpty()) {
                     Text(
                         text = "加载回复中…",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 10.sp,
                         modifier = Modifier.padding(top = 6.dp),
                     )
-                } else {
-                    threadReplies.forEach { reply ->
-                        ThreadReplyRow(reply)
-                    }
+                } else if (!threadLoading && threadReplies.isEmpty()) {
+                    // Saying nothing here reads as a broken button: the thread simply was not
+                    // part of what the prefetcher managed to cache.
+                    Text(
+                        text = "回复未缓存，联网后可加载",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 10.sp,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
                 }
             }
         }
