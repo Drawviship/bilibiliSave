@@ -15,7 +15,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -53,9 +52,7 @@ import kotlin.math.roundToInt
 @Composable
 fun DanmakuSettingsSheet(
     visible: Boolean,
-    enabled: Boolean,
     filter: DanmakuFilter,
-    onEnabledChange: (Boolean) -> Unit,
     onFilterChange: (DanmakuFilter) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -102,26 +99,16 @@ fun DanmakuSettingsSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
-                text = "弹幕设置",
+                text = "弹幕屏蔽设置",
                 fontSize = 16.sp,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface,
             )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("显示弹幕", fontSize = 14.sp)
-                    Text(
-                        text = "关闭后不绘制弹幕层",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Switch(checked = enabled, onCheckedChange = onEnabledChange)
-            }
+            Text(
+                text = "点按播放器底部的「弹」只是开关弹幕；长按它可再次打开这里。",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
 

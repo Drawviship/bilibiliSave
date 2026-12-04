@@ -1246,6 +1246,10 @@ fun PlayerScreen(
                         if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
                         controlsVisible = true
                     },
+                    onToggleDanmaku = {
+                        danmakuEnabled = !danmakuEnabled
+                        ServiceLocator.settings.danmakuEnabled = danmakuEnabled
+                    },
                     onOpenDanmakuSettings = { showDanmakuSheet = true },
                     onToggleFullscreen = { isFullscreen = !isFullscreen },
                     onSelectQuality = { index ->
@@ -1337,12 +1341,7 @@ fun PlayerScreen(
     if (showDanmakuSheet) {
         DanmakuSettingsSheet(
             visible = showDanmakuSheet,
-            enabled = danmakuEnabled,
             filter = danmakuFilter,
-            onEnabledChange = {
-                danmakuEnabled = it
-                ServiceLocator.settings.danmakuEnabled = it
-            },
             onFilterChange = {
                 danmakuFilter = it
                 ServiceLocator.settings.danmakuFilter = it

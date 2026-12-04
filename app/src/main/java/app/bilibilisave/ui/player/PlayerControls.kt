@@ -2,6 +2,8 @@ package app.bilibilisave.ui.player
 
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -220,6 +222,7 @@ fun PlayerBottomBar(
     onScrub: (Float) -> Unit,
     onScrubEnd: () -> Unit,
     onPlayPause: () -> Unit,
+    onToggleDanmaku: () -> Unit,
     onOpenDanmakuSettings: () -> Unit,
     onToggleFullscreen: () -> Unit,
     onSelectQuality: (Int) -> Unit,
@@ -272,10 +275,14 @@ fun PlayerBottomBar(
 
             Box(modifier = Modifier.weight(1f))
 
+            // Tap toggles the layer, long-press opens the shielding sheet. Keeping the switch
+            // and the settings in separate gestures is how the official player does it: a tap
+            // should not cost a sheet round-trip just to mute the danmaku.
             ControlIcon(
                 text = if (danmakuEnabled) "弹" else "禁",
                 highlighted = danmakuEnabled,
-                onClick = onOpenDanmakuSettings,
+                onClick = onToggleDanmaku,
+                onLongClick = onOpenDanmakuSettings,
             )
 
             SpeedMenu(current = speed, onSelect = onSelectSpeed)
@@ -295,17 +302,19 @@ fun PlayerBottomBar(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ControlIcon(
     text: String,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
     highlighted: Boolean = false,
 ) {
     Box(
         modifier = Modifier
             .size(34.dp)
             .clip(CircleShape)
-            .clickable(onClick = onClick),
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
         contentAlignment = Alignment.Center,
     ) {
         Text(
