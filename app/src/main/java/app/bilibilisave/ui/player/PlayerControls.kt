@@ -220,7 +220,7 @@ fun PlayerBottomBar(
     onScrub: (Float) -> Unit,
     onScrubEnd: () -> Unit,
     onPlayPause: () -> Unit,
-    onToggleDanmaku: () -> Unit,
+    onOpenDanmakuSettings: () -> Unit,
     onToggleFullscreen: () -> Unit,
     onSelectQuality: (Int) -> Unit,
     onSelectSpeed: (Float) -> Unit,
@@ -275,7 +275,7 @@ fun PlayerBottomBar(
             ControlIcon(
                 text = if (danmakuEnabled) "弹" else "禁",
                 highlighted = danmakuEnabled,
-                onClick = onToggleDanmaku,
+                onClick = onOpenDanmakuSettings,
             )
 
             SpeedMenu(current = speed, onSelect = onSelectSpeed)

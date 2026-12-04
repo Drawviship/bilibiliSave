@@ -2,6 +2,7 @@ package app.bilibilisave.media.cache
 
 import android.content.Context
 import android.content.SharedPreferences
+import app.bilibilisave.core.model.DanmakuFilter
 
 /**
  * User-tunable prefetch policy.
@@ -62,6 +63,34 @@ class CacheSettings private constructor(private val prefs: SharedPreferences) {
         set(value) = prefs.edit().putBoolean(KEY_DANMAKU, value).apply()
 
     /**
+     * Danmaku shielding rules (quality weight, layout type, keywords).
+     *
+     * Stored as flat keys rather than a serialised blob so a bad value in one field cannot wipe
+     * the rest, and so the "默认屏蔽等级" could later be edited from the settings screen directly.
+     */
+    var danmakuFilter: DanmakuFilter
+        get() = DanmakuFilter(
+            minWeight = prefs.getInt(KEY_DM_MIN_WEIGHT, 0)
+                .coerceIn(0, DanmakuFilter.MAX_WEIGHT),
+            hideScroll = prefs.getBoolean(KEY_DM_HIDE_SCROLL, false),
+            hideTop = prefs.getBoolean(KEY_DM_HIDE_TOP, false),
+            hideBottom = prefs.getBoolean(KEY_DM_HIDE_BOTTOM, false),
+            keywords = prefs.getString(KEY_DM_KEYWORDS, "").orEmpty()
+                .split(',', '，', '\n', ';', '；')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() },
+        )
+        set(value) {
+            prefs.edit()
+                .putInt(KEY_DM_MIN_WEIGHT, value.minWeight.coerceIn(0, DanmakuFilter.MAX_WEIGHT))
+                .putBoolean(KEY_DM_HIDE_SCROLL, value.hideScroll)
+                .putBoolean(KEY_DM_HIDE_TOP, value.hideTop)
+                .putBoolean(KEY_DM_HIDE_BOTTOM, value.hideBottom)
+                .putString(KEY_DM_KEYWORDS, value.keywords.joinToString(","))
+                .apply()
+        }
+
+    /**
      * Cap for the 简介 + comment cache, in MB. `0` turns comment caching off entirely.
      *
      * Kept separate from the video quota because the two have wildly different value densities:
@@ -114,6 +143,11 @@ class CacheSettings private constructor(private val prefs: SharedPreferences) {
         private const val KEY_DELETE_AFTER_WATCH = "delete_after_watch"
         private const val KEY_FEED_SOURCE = "feed_source"
         private const val KEY_DANMAKU = "danmaku_enabled"
+        private const val KEY_DM_MIN_WEIGHT = "danmaku_min_weight"
+        private const val KEY_DM_HIDE_SCROLL = "danmaku_hide_scroll"
+        private const val KEY_DM_HIDE_TOP = "danmaku_hide_top"
+        private const val KEY_DM_HIDE_BOTTOM = "danmaku_hide_bottom"
+        private const val KEY_DM_KEYWORDS = "danmaku_keywords"
         private const val KEY_COMMENT_MB = "comment_cache_mb"
         private const val KEY_UP_AVATAR = "cache_up_avatar"
         private const val KEY_DOWNLOAD_THREADS = "download_threads"

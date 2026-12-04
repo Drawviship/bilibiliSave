@@ -546,7 +546,7 @@ object PrefetchEngine {
     }
 
     /** First-page reply requests a single prefetch may spend. */
-    private const val MAX_INITIAL_REPLY_REQUESTS = 6
+    private const val MAX_INITIAL_REPLY_REQUESTS = 8
 
     /** Reply pages one prefetch tries to reach, page-major across threads (rounds). */
     private const val MAX_INITIAL_REPLY_PAGES = 2

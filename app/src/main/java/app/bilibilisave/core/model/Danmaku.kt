@@ -31,6 +31,50 @@ data class DanmakuElem(
         get() = content.isNotBlank() && (isScrolling || isTop || isBottom) && pool == 0
 }
 
+/**
+ * Local danmaku shielding rules, the same knobs the official player's 弹幕设置 exposes.
+ *
+ * [minWeight] is the "弹幕等级" filter: Bilibili scores every danmaku 0-10 on the server (content
+ * quality / length, used by its own 智能云屏蔽) and ships that score as `weight`. It is NOT the
+ * sender's account level — the danmaku API never sends one — so the filter is expressed against
+ * the score, not against "Lv6 users".
+ *
+ * The other three rules are structural: hide a whole layout type, or drop comments containing a
+ * word. All of them are cheap enough to apply once when the list changes rather than per frame.
+ */
+data class DanmakuFilter(
+    /** Hide danmaku whose server-side quality weight is below this. `0` disables the filter. */
+    val minWeight: Int = 0,
+    val hideScroll: Boolean = false,
+    val hideTop: Boolean = false,
+    val hideBottom: Boolean = false,
+    val keywords: List<String> = emptyList(),
+) {
+    val isNoop: Boolean
+        get() = minWeight <= 0 && !hideScroll && !hideTop && !hideBottom && keywords.isEmpty()
+
+    fun accepts(elem: DanmakuElem): Boolean {
+        if (minWeight > 0 && elem.weight < minWeight) return false
+        if (hideScroll && elem.isScrolling) return false
+        if (hideTop && elem.isTop) return false
+        if (hideBottom && elem.isBottom) return false
+        if (keywords.isNotEmpty()) {
+            val text = elem.content
+            if (keywords.any { text.contains(it, ignoreCase = true) }) return false
+        }
+        return true
+    }
+
+    /** Applies this filter, returning the original list untouched when nothing is filtered. */
+    fun apply(items: List<DanmakuElem>): List<DanmakuElem> =
+        if (isNoop) items else items.filter(::accepts)
+
+    companion object {
+        /** Highest weight seen in practice (the docs say 0-10; some segments carry 11). */
+        const val MAX_WEIGHT = 10
+    }
+}
+
 object DanmakuParser {
 
     /** Decodes a `DmSegMobileReply`. Returns an empty list for malformed input. */

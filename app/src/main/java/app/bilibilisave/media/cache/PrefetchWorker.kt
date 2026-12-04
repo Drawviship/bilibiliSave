@@ -273,6 +273,6 @@ class PrefetchWorker(
         private const val MAX_DANMAKU_BACKFILL = 3
 
         /** Comment pages per worker run that get retried after a throttled prefetch. */
-        private const val MAX_COMMENT_BACKFILL = 3
+        private const val MAX_COMMENT_BACKFILL = 8
     }
 }

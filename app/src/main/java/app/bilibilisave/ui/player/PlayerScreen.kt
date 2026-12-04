@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.lerp
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -168,6 +169,10 @@ fun PlayerScreen(
 
     var speed by remember { mutableFloatStateOf(1f) }
     var danmakuEnabled by remember { mutableStateOf(ServiceLocator.settings.danmakuEnabled) }
+    // Danmaku shielding rules, loaded once and kept in composition state so the settings sheet can
+    // edit them without re-reading SharedPreferences on every recomposition.
+    var danmakuFilter by remember { mutableStateOf(ServiceLocator.settings.danmakuFilter) }
+    var showDanmakuSheet by remember { mutableStateOf(false) }
     var danmakuItems by remember { mutableStateOf<List<DanmakuElem>>(emptyList()) }
     var danmakuFromCache by remember { mutableStateOf(false) }
 
@@ -962,15 +967,24 @@ fun PlayerScreen(
                 modifier = Modifier.fillMaxSize(),
             )
 
-            DanmakuOverlay(
-                items = danmakuItems,
-                positionProvider = { exoPlayer.currentPosition },
-                enabled = danmakuEnabled,
-                // Paused/buffering: the overlay stops redrawing every frame. It used to keep the
-                // canvas spinning at the display refresh rate with a frozen picture.
-                isPlaying = isPlaying,
-                topInsetPx = 0f,
-            )
+            // Filtered once per list/config change, not per frame: the overlay draws from this.
+            // `key(danmakuFilter)` rebuilds the overlay (and its lane partition) when the rules
+            // change, because the partition only ever appends and would keep drawing comments the
+            // new filter rejects.
+            val visibleDanmaku = remember(danmakuItems, danmakuFilter) {
+                danmakuFilter.apply(danmakuItems)
+            }
+            key(danmakuFilter) {
+                DanmakuOverlay(
+                    items = visibleDanmaku,
+                    positionProvider = { exoPlayer.currentPosition },
+                    enabled = danmakuEnabled,
+                    // Paused/buffering: the overlay stops redrawing every frame. It used to keep the
+                    // canvas spinning at the display refresh rate with a frozen picture.
+                    isPlaying = isPlaying,
+                    topInsetPx = 0f,
+                )
+            }
 
             // Gesture surface sits below the controls so buttons still win the touch.
             Box(
@@ -1232,10 +1246,7 @@ fun PlayerScreen(
                         if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
                         controlsVisible = true
                     },
-                    onToggleDanmaku = {
-                        danmakuEnabled = !danmakuEnabled
-                        ServiceLocator.settings.danmakuEnabled = danmakuEnabled
-                    },
+                    onOpenDanmakuSettings = { showDanmakuSheet = true },
                     onToggleFullscreen = { isFullscreen = !isFullscreen },
                     onSelectQuality = { index ->
                         val qn = qualityIds.getOrNull(index)
@@ -1320,6 +1331,23 @@ fun PlayerScreen(
             selectedIndex = selectedPage,
             onSelect = { switchPage(it) },
             onDismiss = { showPagePicker = false },
+        )
+    }
+
+    if (showDanmakuSheet) {
+        DanmakuSettingsSheet(
+            visible = showDanmakuSheet,
+            enabled = danmakuEnabled,
+            filter = danmakuFilter,
+            onEnabledChange = {
+                danmakuEnabled = it
+                ServiceLocator.settings.danmakuEnabled = it
+            },
+            onFilterChange = {
+                danmakuFilter = it
+                ServiceLocator.settings.danmakuFilter = it
+            },
+            onDismiss = { showDanmakuSheet = false },
         )
     }
 }
