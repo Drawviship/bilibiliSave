@@ -18,7 +18,9 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -42,8 +44,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -1268,6 +1272,43 @@ fun PlayerScreen(
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
+
+            // Landscape / fullscreen: the danmaku settings live in a translucent panel docked to
+            // the right edge, over the video, instead of a dialog window that would black out the
+            // picture. Tapping the video closes it.
+            if (showDanmakuSheet && fullscreenActive) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) { detectTapGestures { showDanmakuSheet = false } },
+                )
+            }
+            OverlayVisibility(
+                visible = showDanmakuSheet && fullscreenActive,
+                enter = fadeIn(motion.tweenSpec(Motion.Quick)) +
+                    slideInHorizontally(
+                        motion.tweenSpec(Motion.Standard, easing = Motion.Decelerate),
+                    ) { it },
+                exit = fadeOut(motion.tweenSpec(Motion.Quick)) +
+                    slideOutHorizontally(
+                        motion.tweenSpec(Motion.Standard, easing = Motion.Accelerate),
+                    ) { it },
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .fillMaxHeight()
+                    .fillMaxWidth(0.46f)
+                    .widthIn(max = 400.dp),
+            ) {
+                DanmakuSettingsPanel(
+                    filter = danmakuFilter,
+                    onFilterChange = {
+                        danmakuFilter = it
+                        ServiceLocator.settings.danmakuFilter = it
+                    },
+                    onDismiss = { showDanmakuSheet = false },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
             }
         }
 
@@ -1339,8 +1380,12 @@ fun PlayerScreen(
     }
 
     if (showDanmakuSheet) {
-        DanmakuSettingsSheet(
-            visible = showDanmakuSheet,
+        BackHandler { showDanmakuSheet = false }
+    }
+
+    // Portrait: a dialog. In landscape the panel is drawn inside the player surface instead.
+    if (showDanmakuSheet && !fullscreenActive) {
+        DanmakuSettingsDialog(
             filter = danmakuFilter,
             onFilterChange = {
                 danmakuFilter = it

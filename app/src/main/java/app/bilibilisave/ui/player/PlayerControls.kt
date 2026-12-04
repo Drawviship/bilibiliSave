@@ -22,7 +22,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
@@ -49,8 +52,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -288,10 +289,20 @@ fun PlayerBottomBar(
                 onClick = onToggleDanmaku,
                 onLongClick = onOpenDanmakuSettings,
             )
-            GlyphButton(
-                glyph = PlayerGlyph.SETTINGS,
-                onClick = onOpenDanmakuSettings,
-            )
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onOpenDanmakuSettings),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Settings,
+                    contentDescription = "弹幕屏蔽设置",
+                    tint = Color.White,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
 
             SpeedMenu(current = speed, onSelect = onSelectSpeed)
 
@@ -341,7 +352,7 @@ private fun ControlIcon(
  * looked like a pair. Drawing both from the same 20dp box with the same fill and corner radius
  * makes them visually identical.
  */
-private enum class PlayerGlyph { PLAY, PAUSE, FULLSCREEN, EXIT_FULLSCREEN, SETTINGS }
+private enum class PlayerGlyph { PLAY, PAUSE, FULLSCREEN, EXIT_FULLSCREEN }
 
 @Composable
 private fun GlyphButton(
@@ -434,37 +445,6 @@ private fun DrawScope.drawPlayerGlyph(glyph: PlayerGlyph, tint: Color) {
             }
         }
 
-        PlayerGlyph.SETTINGS -> {
-            // A gear drawn from eight teeth plus two rings: the material-icons artifact is not a
-            // dependency of this app, and a text "⚙" falls into the emoji font (coloured, wrong
-            // weight) on exactly the devices this player targets.
-            val cx = w / 2f
-            val cy = h / 2f
-            val ring = w * 0.30f
-            val toothWidth = w * 0.11f
-            val toothHeight = w * 0.16f
-            repeat(8) { index ->
-                rotate(degrees = index * 45f, pivot = Offset(cx, cy)) {
-                    drawRoundRect(
-                        color = tint,
-                        topLeft = Offset(cx - toothWidth / 2f, cy - ring - toothHeight * 0.62f),
-                        size = Size(toothWidth, toothHeight),
-                        cornerRadius = CornerRadius(toothWidth * 0.28f),
-                    )
-                }
-            }
-            drawCircle(
-                color = tint,
-                radius = ring,
-                center = Offset(cx, cy),
-                style = Stroke(width = w * 0.13f),
-            )
-            drawCircle(
-                color = tint,
-                radius = w * 0.13f,
-                center = Offset(cx, cy),
-            )
-        }
     }
 }
 
