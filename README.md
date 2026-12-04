@@ -292,6 +292,8 @@ Set-Content pkg.txt 'platforms;android-37.2'
 
 ## 许可证
 
+Copyright (C) 2026 Drawviship
+
 本项目以 [GNU General Public License v3.0](LICENSE) 发布。你可以自由使用、修改和分发本软件，
 但分发修改版时必须同样以 GPL-3.0 公开源代码，且本软件不提供任何担保。
 
