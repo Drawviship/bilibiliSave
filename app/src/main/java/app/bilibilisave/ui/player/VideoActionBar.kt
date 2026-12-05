@@ -147,10 +147,18 @@ fun VideoActionBar(
     var favFoldersLoading by remember { mutableStateOf(false) }
     var favSelected by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var favInitial by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    /**
+     * True once [favInitial] reflects the server's answer for *this* opening.
+     *
+     * Guards the diff in [confirmFav]: before the load finishes (or when it fails) `favInitial` is
+     * not a valid baseline, and diffing against it would send `add` for folders the video is
+     * already in — or no `del` at all.
+     */
+    var favReady by remember { mutableStateOf(false) }
 
     // Coin dialog state.
     var showCoinDialog by remember { mutableStateOf(false) }
-    var coinMultiply by remember { mutableIntStateOf(1) }
+    var coinGift by remember { mutableIntStateOf(1) }
     var coinAlsoLike by remember { mutableStateOf(true) }
 
     val scope = rememberCoroutineScope()
@@ -177,13 +185,17 @@ fun VideoActionBar(
             favorited = read.favorite
             LikeStore.setFavourited(videoKey, read.favorite)
         }
-        // Coins need their own query: `archive/relation` does expose a `coin` field, but it is the
-        // viewer's own count only on some responses. `archive/coins` is the documented endpoint for
-        // exactly this question (`data.multiply`, 0 when not given), so it is authoritative here.
+        // Coins get their own query. `archive/relation` does carry a `coin` field, but
+        // `archive/coins` is the endpoint documented for exactly this question (`data.multiply`,
+        // 0 when not given), so it wins whenever it answers. It must run *after* the relation read
+        // or the coarser value would overwrite it.
         val given = ServiceLocator.api.archiveCoins(videoKey)
         if (given != null) {
             myCoins = given
-            android.util.Log.i("CoinAction", "already given=$given for key=$videoKey")
+            android.util.Log.i(
+                "CoinAction",
+                "already given=$given remaining=${MAX_COINS_PER_VIDEO - given} for key=$videoKey",
+            )
         }
         if (aid > 0) {
             inToView = runCatching { ServiceLocator.api.toViewContains(aid) }.getOrDefault(false)
@@ -273,8 +285,16 @@ fun VideoActionBar(
 
     fun openFavDialog() {
         if (busy) return
-        showFavDialog = true
+        // Reset the working selection to the last *confirmed* one before anything else.
+        //
+        // The dialog's contents are loaded asynchronously, but `showFavDialog` flips immediately.
+        // Without this reset, an edit that was abandoned last time (dialog dismissed mid-way)
+        // survived in `favSelected`, and a quick 确定 — or a confirm after a failed load — sent
+        // that stale selection, computing add/del against an equally stale `favInitial`.
+        favSelected = favInitial
+        favReady = false
         favFoldersLoading = true
+        showFavDialog = true
         scope.launch {
             runCatching { ServiceLocator.api.favFolders(account.mid) }
                 .onSuccess { folders ->
@@ -287,12 +307,38 @@ fun VideoActionBar(
                         }
                     }.getOrDefault(emptyList())
                     val ids = containing.map { it.id }.toSet()
+                    // The server is authoritative for "which folders is this in": adopt it as the
+                    // new baseline, and re-seed the working selection from it.
                     favInitial = ids
                     favSelected = ids
+                    favorited = ids.isNotEmpty()
+                    LikeStore.setFavourited(videoKey, ids.isNotEmpty())
+                    // Only now may 确定 be pressed: before this the dialog has no valid baseline.
+                    favReady = true
                 }
-                .onFailure { notice = describe(it) }
+                .onFailure { throwable ->
+                    notice = describe(throwable)
+                    // No baseline ⇒ nothing may be submitted. Clear both so a later confirm cannot
+                    // diff against a value from a previous opening.
+                    favInitial = emptySet()
+                    favSelected = emptySet()
+                    favReady = false
+                }
             favFoldersLoading = false
         }
+    }
+
+    /**
+     * Closes the favorite dialog, discarding unconfirmed edits.
+     *
+     * Every close path goes through here (cancel button, back/outside tap, and after a successful
+     * submit) so `favSelected` never outlives the dialog in a state that disagrees with
+     * `favInitial`.
+     */
+    fun closeFavDialog() {
+        showFavDialog = false
+        favSelected = favInitial
+        favReady = false
     }
 
     /**
@@ -300,12 +346,21 @@ fun VideoActionBar(
      *
      * Also drives the count: a video counts once toward 收藏 no matter how many folders it sits
      * in, so only the empty↔non-empty transition moves the number.
+     *
+     * Refuses to run until the baseline is known ([favReady]): diffing against an empty or stale
+     * `favInitial` would add the video to folders it is already in, or fail to remove it at all.
      */
     fun confirmFav() {
+        if (!favReady) {
+            // Nothing to submit yet (still loading, or the load failed). Keep the dialog open so
+            // the user sees the reason rather than a silent no-op.
+            if (!favFoldersLoading) notice = "收藏夹还没加载出来，稍等下再试"
+            return
+        }
         val add = (favSelected - favInitial).toList()
         val del = (favInitial - favSelected).toList()
         if (add.isEmpty() && del.isEmpty()) {
-            showFavDialog = false
+            closeFavDialog()
             return
         }
         val wasFavorite = favorited
@@ -313,10 +368,10 @@ fun VideoActionBar(
             ServiceLocator.api.favDeal(aid, addIds = add, delIds = del)
             favInitial = favSelected
             favorited = favSelected.isNotEmpty()
+            LikeStore.setFavourited(videoKey, favorited)
             if (!wasFavorite && favorited) favCount += 1
             if (wasFavorite && !favorited) favCount = (favCount - 1).coerceAtLeast(0L)
-            showFavDialog = false
-
+            closeFavDialog()
         }
     }
 
@@ -324,7 +379,7 @@ fun VideoActionBar(
     fun removeFromAllFolders() {
         val del = favInitial.toList()
         if (del.isEmpty()) {
-            showFavDialog = false
+            closeFavDialog()
             return
         }
         runAction {
@@ -332,68 +387,65 @@ fun VideoActionBar(
             favInitial = emptySet()
             favSelected = emptySet()
             favorited = false
+            LikeStore.setFavourited(videoKey, false)
             favCount = (favCount - 1).coerceAtLeast(0L)
-            showFavDialog = false
-
+            closeFavDialog()
         }
     }
 
     /**
      * 投币.
      *
-     * `multiply` is the **total** the user wants on the video, so the dialog shows what is left
-     * rather than a blank 1/2 choice:
+     * **`multiply` is how many coins this call adds, not the running total.** That distinction cost
+     * several rounds: sending `multiply=1` twice really does put two coins on the video, and the
+     * earlier code treated the value as a total — so after the second gift the local count stayed
+     * at 1 while the account had 2, the button stayed enabled, and the third tap only found out by
+     * hitting the server's `34005 超过投币上限`.
      *
-     *  - 0 given → offer 1 or 2
-     *  - 1 given → offer only 1 more (the total becomes 2) and say so
-     *  - 2 given → the action is disabled and the dialog is not even opened
-     *
-     * Bilibili's own rule is one or two coins per video; a third is refused with `34005
-     * 超过投币上限`, and re-sending `multiply=1` when one is already in does nothing while still
-     * answering `code=0` — which is why the button used to look like it worked but the count never
-     * moved.
+     * The cap is two per video, so what can still be given is `2 - alreadyGiven`, and the dialog
+     * only offers that.
      */
     fun openCoinDialog() {
         if (busy) return
         if (myCoins >= MAX_COINS_PER_VIDEO) {
-            notice = "这个视频已经投过 ${MAX_COINS_PER_VIDEO} 枚硬币了"
+            notice = "这个视频最多投 ${MAX_COINS_PER_VIDEO} 枚硬币，已经投满了"
             return
         }
-        // Default to the smallest remaining gift; with one already in, only 1 is possible.
-        coinMultiply = 1
+        // Default to one coin — the common case — and never more than what is still allowed.
+        coinGift = 1
         coinAlsoLike = likeState != LikeState.LIKED
         showCoinDialog = true
     }
 
     fun confirmCoin() {
-        val requested = coinMultiply.coerceIn(1, MAX_COINS_PER_VIDEO)
-        // Guard in the action too, not just in the dialog: the dialog state can be stale if the
-        // read-back landed while it was open.
-        if (myCoins >= MAX_COINS_PER_VIDEO) {
+        val remaining = (MAX_COINS_PER_VIDEO - myCoins).coerceAtLeast(0)
+        if (remaining <= 0) {
             showCoinDialog = false
-            notice = "这个视频已经投过 ${MAX_COINS_PER_VIDEO} 枚硬币了"
+            notice = "这个视频最多投 ${MAX_COINS_PER_VIDEO} 枚硬币，已经投满了"
             return
         }
-        val newlyGiven = (requested - myCoins).coerceAtLeast(0)
+        // "how many to add now", clamped to what is still allowed
+        val add = coinGift.coerceIn(1, remaining)
         val willLike = coinAlsoLike && likeState != LikeState.LIKED
         runAction {
             runCatching {
-                ServiceLocator.api.coinVideo(videoKey, multiply = requested, alsoLike = coinAlsoLike)
+                ServiceLocator.api.coinVideo(videoKey, multiply = add, alsoLike = coinAlsoLike)
             }.onFailure { error ->
-                // 34005 means the server already considers this video at the cap (for instance the
-                // coins were given from another client). Adopt that instead of reporting a failure,
-                // so the button settles on "已投满" rather than looking broken.
+                // 34005 means the account already has the cap on this video — often because coins
+                // were given from the official client. Adopt the cap instead of reporting a
+                // failure, so the button settles on 已投满 rather than looking broken.
                 if (error is BiliApiException && error.code == COIN_ALREADY_AT_LIMIT) {
                     myCoins = MAX_COINS_PER_VIDEO
                     showCoinDialog = false
-                    notice = "这个视频已经投过 ${MAX_COINS_PER_VIDEO} 枚硬币了"
+                    notice = "这个视频最多投 ${MAX_COINS_PER_VIDEO} 枚硬币，已经投满了"
                     return@runAction
                 }
                 throw error
             }
-            // Never increase the displayed total by more than actually got added.
-            coinCount += newlyGiven
-            myCoins = maxOf(myCoins, requested)
+            // The gift is additive, so both the total shown to the user and the account's own
+            // count move by exactly `add`.
+            coinCount += add
+            myCoins = (myCoins + add).coerceAtMost(MAX_COINS_PER_VIDEO)
             if (willLike) {
                 likeState = LikeState.LIKED
                 LikeStore.setLiked(videoKey, true)
@@ -402,7 +454,7 @@ fun VideoActionBar(
             showCoinDialog = false
             android.util.Log.i(
                 "CoinAction",
-                "coin ok requested=$requested newlyGiven=$newlyGiven myCoins=$myCoins",
+                "coin ok add=$add now=$myCoins remaining=${MAX_COINS_PER_VIDEO - myCoins}",
             )
         }
     }
@@ -553,7 +605,8 @@ fun VideoActionBar(
 
     if (showFavDialog) {
         AlertDialog(
-            onDismissRequest = { showFavDialog = false },
+            // Outside tap / back: discard the edits, do not leave them for the next opening.
+            onDismissRequest = { closeFavDialog() },
             title = { Text("收藏到", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
             text = {
                 if (favFoldersLoading) {
@@ -597,7 +650,12 @@ fun VideoActionBar(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { confirmFav() }) { Text("确定") }
+                TextButton(
+                    onClick = { confirmFav() },
+                    // Nothing can be submitted before the baseline is known: the diff would be
+                    // computed against an empty or stale `favInitial`.
+                    enabled = favReady,
+                ) { Text("确定") }
             },
             dismissButton = {
                 // 取消收藏 is a first-class action here, not a hidden long-press: having to untick
@@ -608,7 +666,7 @@ fun VideoActionBar(
                         Text("取消收藏", color = MaterialTheme.colorScheme.error)
                     }
                 } else {
-                    TextButton(onClick = { showFavDialog = false }) { Text("关闭") }
+                    TextButton(onClick = { closeFavDialog() }) { Text("关闭") }
                 }
             },
         )
@@ -620,14 +678,14 @@ fun VideoActionBar(
             title = { Text("投币", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
             text = {
                 Column {
-                    // State the *total* rather than "投入几枚": with one coin already in the total
-                    // is always 2, and offering a free 1/2 choice would let the user pick a value
-                    // the server refuses.
+                    // The choice is "how many to give now", because that is what `multiply` means.
+                    // What is still allowed is `2 - alreadyGiven`, so a video with one coin in
+                    // offers exactly one option.
+                    val remaining = (MAX_COINS_PER_VIDEO - myCoins).coerceAtLeast(0)
                     Text(
                         text = when {
                             myCoins <= 0 -> "每个视频最多投 ${MAX_COINS_PER_VIDEO} 枚硬币"
-                            else -> "已投过 $myCoins 枚，还可再投 " +
-                                "${MAX_COINS_PER_VIDEO - myCoins} 枚（合计 $MAX_COINS_PER_VIDEO 枚）"
+                            else -> "已投过 $myCoins 枚，还能再投 $remaining 枚"
                         },
                         fontSize = 11.sp,
                     )
@@ -635,14 +693,10 @@ fun VideoActionBar(
                         modifier = Modifier.padding(top = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        // Only totals that are still allowed: 1 coin means "1 枚 more" is the only
-                        // legal choice.
-                        val choices = (myCoins + 1..MAX_COINS_PER_VIDEO).toList()
-                        choices.forEach { total ->
-                            val label = if (myCoins > 0) "共 $total 枚" else "$total 枚"
+                        (1..remaining).forEach { count ->
                             Text(
-                                text = label,
-                                color = if (coinMultiply == total) {
+                                text = "$count 枚",
+                                color = if (coinGift == count) {
                                     MaterialTheme.colorScheme.onPrimary
                                 } else {
                                     MaterialTheme.colorScheme.onSurfaceVariant
@@ -651,13 +705,13 @@ fun VideoActionBar(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(
-                                        if (coinMultiply == total) {
+                                        if (coinGift == count) {
                                             MaterialTheme.colorScheme.primary
                                         } else {
                                             MaterialTheme.colorScheme.surfaceVariant
                                         },
                                     )
-                                    .clickable { coinMultiply = total }
+                                    .clickable { coinGift = count }
                                     .padding(horizontal = 14.dp, vertical = 6.dp),
                             )
                         }

@@ -962,11 +962,15 @@ class BiliApi(
     }
 
     /**
-     * Gives [multiply] (1 or 2) coins; [alsoLike] mirrors Bilibili's "同时点赞" option.
+     * Gives [multiply] coins; [alsoLike] mirrors Bilibili's "同时点赞" option.
      *
-     * `multiply` is the **total** the user wants on the video, not the amount to add: giving a
-     * second coin to a video that already has one is sent as `multiply=2`. Bilibili rejects a
-     * third coin with `34005 超过投币上限`, which [archiveCoins] lets the UI avoid entirely.
+     * **`multiply` is how many coins this call adds — it is not the running total.** Verified from
+     * the wire: sending `multiply=1` twice successfully leaves the video with 2 coins, after which
+     * the third call is refused with `34005 超过投币上限`. Treating the value as a total (as an
+     * earlier version did) makes the local count drift below the real one, so the button stays
+     * enabled past the cap.
+     *
+     * Bilibili allows at most 2 per video, so callers must never send more than `2 - alreadyGiven`.
      */
     suspend fun coinVideo(videoKey: String, multiply: Int, alsoLike: Boolean) {
         if (videoKey.isBlank()) return
