@@ -47,12 +47,25 @@ data class Owner(
     val face: String? = null,
 )
 
+/**
+ * Engagement counters for one video.
+ *
+ * `coin` and `favorite` were added for the player's action bar: without them 投币/收藏 could only
+ * show a state ("已收藏"), which reads as a status rather than a count and made those two buttons
+ * look different from 点赞. The web `view` endpoint sends both; the feed cards simply ignore them.
+ */
 @Serializable
 data class Stat(
     val view: Long = 0,
     val like: Long = 0,
     val danmaku: Long = 0,
     val reply: Long = 0,
+    /** Coins given by everyone. */
+    val coin: Long = 0,
+    /** Times added to a favorite folder. */
+    val favorite: Long = 0,
+    /** Times shared (`share` on the web response). */
+    val share: Long = 0,
 )
 
 @Serializable

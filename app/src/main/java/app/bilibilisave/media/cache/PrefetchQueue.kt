@@ -152,10 +152,71 @@ object PrefetchQueue {
         persist(context)
     }
 
+    /**
+     * Adds jobs from a non-feed source: the account's favorite folders and 稍后再看.
+     *
+     * Deliberately not [submit]: those lists are not "the active feed", so they must not reset the
+     * queue when the source changes, and they carry no cid (the list endpoints do not expose one —
+     * [PrefetchEngine.prefetchOne] resolves it from `view` at download time).
+     *
+     * Everything else is shared with the feed path on purpose: a favorite must not bypass the
+     * duration cap, the entry cap, or the cached/watched/disliked filters, otherwise turning this
+     * on would download what the user already finished or blocked.
+     *
+     * @return how many jobs were actually added.
+     */
+    @Synchronized
+    fun submitExtra(
+        context: Context,
+        items: List<FeedItem>,
+        limit: Int,
+        maxDurationSeconds: Long,
+        tag: String,
+    ): Int {
+        init(context)
+        val now = System.currentTimeMillis()
+        var added = 0
+        items.asSequence()
+            .filter { it.isVideo }
+            .take(limit)
+            .forEachIndexed { index, item ->
+                val key = item.videoKey
+                if (item.durationSeconds > 0 && item.durationSeconds > maxDurationSeconds) {
+                    return@forEachIndexed
+                }
+                if (pending.containsKey(key)) return@forEachIndexed
+                if (CachedMetaStore.get(key)?.let { VodCache.isFullyCached(it) } == true) {
+                    return@forEachIndexed
+                }
+                if (WatchHistory.isFinished(key)) return@forEachIndexed
+                if (DislikeStore.isBlocked(key, item.owner?.mid)) return@forEachIndexed
+                if (pending.size >= MAX_SIZE) return@forEachIndexed
+                added++
+                pending[key] = PrefetchJob(
+                    bvid = key,
+                    cid = item.cid,
+                    title = item.title,
+                    cover = item.cover,
+                    upName = item.owner?.name,
+                    duration = item.durationSeconds,
+                    // Negative priority: these jobs are the user's explicit intent, so they go
+                    // before the recommendation feed's backlog while still respecting the cap.
+                    priority = -1 - index,
+                    enqueuedAt = now,
+                    source = tag,
+                )
+            }
+        if (added > 0) persist(context)
+        android.util.Log.i(
+            "PrefetchQueue",
+            "submitExtra tag=$tag added=$added limit=$limit total=${pending.size}",
+        )
+        return added
+    }
+
     /** Highest-priority pending job, or null when the queue is empty. */
     @Synchronized
-    fun next(context: Context): PrefetchJob? {
-        init(context)
+    fun next(context: Context): PrefetchJob? {        init(context)
         return pending.values.minByOrNull { it.priority }?.also { pending.remove(it.bvid) }
     }
 

@@ -44,7 +44,8 @@ media/cache/  VodCache（SimpleCache 单例）、Prefetch*、DanmakuStore、Comm
               AvatarStore、WatchHistory、PlaybackGuard、CacheSettings
 playback/     PlaybackSession（进程级 ExoPlayer）、PlaybackService（MediaSessionService + 通知）
 di/           ServiceLocator（手工单例，没有 Koin）
-ui/           feed / player / cache / download / history / login / space / settings
+ui/           feed / player / cache / download / history / login / space / settings /
+              search / collection（收藏+稍后再看）/ components（共享卡片）
 ```
 
 导航是 `ui/App.kt` 里一个手写的回退栈（`sealed interface Screen`），没有用 navigation-compose。
@@ -103,6 +104,14 @@ ui/           feed / player / cache / download / history / login / space / setti
     `DownloadMeter.setTotal/setDone/progress` 提供本次下载进度（下载页进度条）。
     播放让路由 `TrackDownloader.YieldToPlayback` 承担：每 512KB 检查 `PlaybackGuard.isActive`，
     `PrefetchEngine` 捕获后返回 false（任务重新入队，已写完的段保留）。
+13. **收藏夹 / 稍后再看是第二类预取源（可开关，默认关）**：`CacheSettings.prefetchFavorites` /
+    `prefetchToView` 打开后，`CollectionPrefetch` 在 Worker 补货时先于推荐流被尝试（每个源
+    10 分钟最多一次），通过 `PrefetchQueue.submitExtra` 入队——它**不**重置队列、**不**改
+    `queue_source`、允许 `cid = 0`（这两类列表不带 cid，由 `PrefetchEngine.prefetchOne` 用
+    `view` 解析一次）。时长上限、条目上限、已缓存/已看完/已屏蔽这些过滤与推荐流共用，配额和
+    `PrefetchBudget` 也共用。`CollectionPrefetch.watchedKeys` 同时是 `CacheRetention` 的保留保护：
+    只要还在列表里就不累计 `missStreak`，也不会被"滑出推荐流"和条目上限规则删掉（配额压力下
+    仍可能被淘汰）。收藏夹按轮转取各夹的一页，稍后再看取第 1 页；开关关闭时对应保护立即释放。
 
 ## 踩过的坑（按踩坑代价排序）
 
@@ -207,6 +216,7 @@ B 站开始掐。表现：约 10% 的视频只有简介没有评论。
 ## 未完成的方向
 
 - 评论**发送**（需要 csrf + WBI + 可能的验证码）
-- 搜索 / 动态 / 收藏
+- **动态（关注时间线）**：0.7.0 明确不做——`/x/polymer/web-dynamic/v1/feed/all` 卡片类型多、
+  风控最重，收益已被「关注列表 + 空间页」覆盖
 - 画中画、投屏、连播（自动下一P）
 - 竖屏 Story 流

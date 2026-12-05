@@ -14,6 +14,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,6 +29,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.CircleShape
@@ -62,6 +65,7 @@ import app.bilibilisave.core.model.Comment
 import app.bilibilisave.core.model.FeedItem
 import app.bilibilisave.core.model.VideoDetail
 import app.bilibilisave.core.model.formatCount
+import app.bilibilisave.core.model.formatDuration
 import app.bilibilisave.media.cache.AvatarStore
 import app.bilibilisave.ui.motion.BouncingDots
 import app.bilibilisave.ui.motion.LocalMotion
@@ -74,6 +78,10 @@ import java.util.Locale
 
 /** Which pane is showing under the video. */
 enum class PlayerTab { INTRO, COMMENTS }
+
+/** Text metrics of the description block; the collapsed box is exactly this many lines tall. */
+private val DESCRIPTION_LINE_HEIGHT = 19.sp
+private const val COLLAPSED_DESCRIPTION_LINES = 4
 
 /**
  * The tab strip directly under the player — the same shape Bilibili uses: plain labels with an
@@ -158,7 +166,7 @@ private fun TabLabel(
     }
 }
 
-/** The "简介" pane: title, uploader, stats and the description text. */
+/** The "简介" pane: title, uploader, stats, description, then the related-video list. */
 @Composable
 fun IntroPane(
     video: FeedItem,
@@ -168,14 +176,94 @@ fun IntroPane(
     danmakuFromCache: Boolean,
     playingFromCache: Boolean,
     errorText: String?,
+    related: List<FeedItem>,
+    relatedLoading: Boolean,
+    relatedMessage: String?,
+    listState: LazyListState,
     modifier: Modifier = Modifier,
     onOpenSpace: (mid: Long, name: String, face: String?) -> Unit = { _, _, _ -> },
+    onOpenVideo: (FeedItem) -> Unit = {},
 ) {
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+    // A `LazyColumn` instead of the old `Column`: the related list is appended below the
+    // description, and with a plain Column everything past the fold was clipped and unreachable.
+    // [listState] is owned by the player screen so scrolling this pane can collapse the video
+    // stage exactly like the comment pane does on vertical uploads.
+    LazyColumn(
+        state = listState,
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
     ) {
+        item(key = "header") {
+            IntroHeader(
+                video = video,
+                detail = detail,
+                detailLoading = detailLoading,
+                danmakuCount = danmakuCount,
+                danmakuFromCache = danmakuFromCache,
+                playingFromCache = playingFromCache,
+                errorText = errorText,
+                onOpenSpace = onOpenSpace,
+            )
+        }
+
+        item(key = "related-title") {
+            Text(
+                text = "相关推荐",
+                color = MaterialTheme.colorScheme.onBackground,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(top = 20.dp, bottom = 2.dp),
+            )
+        }
+
+        // One status line rather than a dedicated empty-state block: the heading is already on
+        // screen, so loading / offline / no-suggestions differ only in what that line says.
+        // `relatedMessage` carries both failure paths — the user reads them the same way: there
+        // is nothing to suggest right now.
+        if (relatedLoading || relatedMessage != null) {
+            item(key = "related-status") {
+                Row(
+                    modifier = Modifier.padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (relatedLoading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(12.dp),
+                            strokeWidth = 1.5.dp,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(
+                        text = if (relatedLoading) "正在加载相关推荐…" else relatedMessage.orEmpty(),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 11.sp,
+                    )
+                }
+            }
+        }
+
+        // The index is part of the key: the endpoint occasionally repeats a video, and a
+        // duplicate key would crash the LazyColumn.
+        itemsIndexed(related, key = { index, item -> "related_${item.videoKey}_$index" }) { _, item ->
+            RelatedVideoRow(video = item, onClick = { onOpenVideo(item) })
+        }
+    }
+}
+
+/** Title / uploader / stats / description — everything above the related list. */
+@Composable
+private fun IntroHeader(
+    video: FeedItem,
+    detail: VideoDetail?,
+    detailLoading: Boolean,
+    danmakuCount: Int,
+    danmakuFromCache: Boolean,
+    playingFromCache: Boolean,
+    errorText: String?,
+    onOpenSpace: (mid: Long, name: String, face: String?) -> Unit,
+) {
+    Column {
         Text(
             text = detail?.title?.takeIf { it.isNotBlank() } ?: video.title.orEmpty(),
             color = MaterialTheme.colorScheme.onBackground,
@@ -213,19 +301,24 @@ fun IntroPane(
                 text = upName,
                 color = MaterialTheme.colorScheme.primary,
                 fontSize = 12.sp,
-                modifier = if (upMid > 0) {
-                    Modifier.clickable { onOpenSpace(upMid, upName, upFace) }
-                } else {
-                    Modifier
-                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .then(
+                        if (upMid > 0) {
+                            Modifier.clickable { onOpenSpace(upMid, upName, upFace) }
+                        } else {
+                            Modifier
+                        },
+                    ),
             )
-            val views = detail?.stat?.view ?: video.stat?.view ?: 0
-            if (views > 0) {
-                Text(
-                    text = " · ${formatCount(views)}播放",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 11.sp,
-                )
+            // 关注 belongs to the author, not to the video's action bar: it is the one action
+            // here that changes a *relationship*. It sits right after the name so it reads as
+            // "this uploader — follow", the same place every other client puts it.
+            if (upMid > 0) {
+                Spacer(Modifier.width(8.dp))
+                FollowButton(upMid = upMid)
             }
             val publishedAt = detail?.pubdate ?: 0
             if (publishedAt > 0) {
@@ -233,16 +326,30 @@ fun IntroPane(
                     text = " · ${formatPublishDate(publishedAt)}",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontSize = 11.sp,
+                    maxLines = 1,
                 )
             }
         }
 
+        // 点赞 / 投币 / 收藏 / 稍后再看 for *this* video. Appears under the uploader row because
+        // the intro pane is where the user looks after deciding the video is worth keeping.
+        // 关注 is not in here: it is a relation to the uploader and lives on the row above.
+        VideoActionBar(video = video, detail = detail)
+
+        // Stats line: play count first, then danmaku and cache state.
+        //
+        // 播放量 used to sit on the uploader row, where it competed with the name and the date for
+        // one line — and the 弹幕 chip was left alone on this row with nothing beside it. Both are
+        // the same kind of fact (how much this video has been watched), so they belong together.
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 10.dp),
+                .padding(top = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
+            val views = detail?.stat?.view ?: video.stat?.view ?: 0
+            if (views > 0) StatChip("${formatCount(views)}播放")
             StatChip(if (danmakuCount > 0) "弹幕 ${formatCount(danmakuCount.toLong())}" else "无弹幕")
             if (playingFromCache) StatChip(if (danmakuFromCache) "离线可看" else "本地缓存")
             if (detailLoading) StatChip("简介加载中…")
@@ -263,22 +370,132 @@ fun IntroPane(
         )
 
         val description = detail?.desc?.trim().orEmpty()
+        val hasDescription = description.isNotEmpty()
+        // Collapsed, the description is at most [COLLAPSED_DESCRIPTION_LINES] lines (a hard
+        // height was wrong: a 3-line description left an empty line between the ellipsis and the
+        // "展开" control, i.e. wasted screen space). Short descriptions simply take less room.
+        var descExpanded by remember(detail?.aid) { mutableStateOf(false) }
+        var descOverflow by remember(detail?.aid) { mutableStateOf(false) }
         Text(
             text = when {
-                description.isNotEmpty() -> description
+                hasDescription -> description
                 detailLoading -> "正在加载简介…"
                 detail == null -> "简介没能加载（可能是离线且没有本地缓存）"
                 else -> "这个视频没有简介"
             },
-            color = if (description.isEmpty()) {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            } else {
+            color = if (hasDescription) {
                 MaterialTheme.colorScheme.onBackground
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
             },
             fontSize = 13.sp,
-            lineHeight = 19.sp,
+            lineHeight = DESCRIPTION_LINE_HEIGHT,
+            maxLines = if (descExpanded) Int.MAX_VALUE else COLLAPSED_DESCRIPTION_LINES,
+            overflow = TextOverflow.Ellipsis,
+            onTextLayout = { layout ->
+                // Only the collapsed layout can be truncated. Keeping the flag once expanded is
+                // what keeps the "收起" control on screen.
+                if (!descExpanded) descOverflow = layout.hasVisualOverflow
+            },
             modifier = Modifier.padding(top = 12.dp),
         )
+
+        if (hasDescription && (descOverflow || descExpanded)) {
+            // Tap target is the whole row, not the two characters: a bare 展开 was a ~20dp hit
+            // area right under a large text block.
+            Row(
+                modifier = Modifier
+                    .padding(top = 2.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .clickable { descExpanded = !descExpanded }
+                    .padding(horizontal = 2.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (descExpanded) "收起" else "展开",
+                    color = MaterialTheme.colorScheme.primary,
+                    fontSize = 12.sp,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * One row under 相关推荐: cover with duration, two-line title, uploader and play count.
+ *
+ * A horizontal row instead of the feed's two-column card: this list is a footnote under the
+ * description, and a grid would push the comments tab a full screen further down.
+ */
+@Composable
+private fun RelatedVideoRow(video: FeedItem, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 8.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(112.dp)
+                .aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(6.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+        ) {
+            AsyncImage(
+                model = video.cover,
+                contentDescription = video.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+            val duration = formatDuration(video.durationSeconds)
+            if (duration.isNotEmpty()) {
+                Text(
+                    text = duration,
+                    color = Color.White,
+                    fontSize = 10.sp,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(4.dp)
+                        .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(3.dp))
+                        .padding(horizontal = 3.dp, vertical = 1.dp),
+                )
+            }
+        }
+
+        Column(modifier = Modifier.padding(start = 10.dp).weight(1f)) {
+            Text(
+                text = video.title.orEmpty(),
+                color = MaterialTheme.colorScheme.onBackground,
+                fontSize = 13.sp,
+                lineHeight = 17.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Row(
+                modifier = Modifier.padding(top = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = video.owner?.name.orEmpty(),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                val views = video.stat?.view ?: 0
+                if (views > 0) {
+                    Text(
+                        text = " · ${formatCount(views)}播放",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
     }
 }
 

@@ -27,8 +27,10 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -77,6 +79,8 @@ import app.bilibilisave.core.model.formatCount
 import app.bilibilisave.core.model.formatDuration
 import app.bilibilisave.di.ServiceLocator
 import app.bilibilisave.ui.DownloadSpeedBadge
+import app.bilibilisave.ui.components.VecIcon
+import app.bilibilisave.ui.components.VecPaths
 import app.bilibilisave.ui.motion.BouncingDots
 import app.bilibilisave.ui.motion.LocalMotion
 import app.bilibilisave.ui.motion.Motion
@@ -90,6 +94,7 @@ fun FeedScreen(
     viewModel: FeedViewModel = viewModel(),
     refreshKey: Int = 0,
     onItemClick: (FeedItem) -> Unit = {},
+    onOpenSearch: () -> Unit = {},
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val gridState = rememberLazyGridState()
@@ -135,7 +140,10 @@ fun FeedScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
                         Text("推荐", fontWeight = FontWeight.Bold)
                         Text(
                             text = if (state.source == FeedSource.PC) "PC" else "App",
@@ -148,6 +156,18 @@ fun FeedScreen(
                                     RoundedCornerShape(4.dp),
                                 )
                                 .padding(horizontal = 5.dp, vertical = 1.dp),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        // The search field lives in the title row, right after the source tag.
+                        //
+                        // It used to be a full-width bar of its own *below* the app bar, which
+                        // cost a whole extra row of vertical space on the feed and left it
+                        // competing with the download-speed badge in `actions` for the right edge.
+                        // Inline in the title it is where the eye already is, and the badge keeps
+                        // the corner to itself.
+                        SearchEntryBar(
+                            onClick = onOpenSearch,
+                            modifier = Modifier.weight(1f),
                         )
                     }
                 },
@@ -163,21 +183,30 @@ fun FeedScreen(
         },
     ) { innerPadding ->
         val pullState = rememberPullToRefreshState()
-        PullToRefreshBox(
-            isRefreshing = state.isRefreshing,
-            onRefresh = viewModel::refresh,
-            state = pullState,
-            indicator = {
-                BiliRefreshIndicator(
-                    state = pullState,
-                    isRefreshing = state.isRefreshing,
-                    modifier = Modifier.align(Alignment.TopCenter),
-                )
-            },
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
+            // Captured so the skeleton overlay below can call the ColumnScope variant of
+            // `AnimatedVisibility` explicitly: it sits inside a `Box`, where the implicit receiver
+            // is BoxScope, and both scopes in one call site make the resolution ambiguous.
+            val columnScope: ColumnScope = this
+            PullToRefreshBox(
+                isRefreshing = state.isRefreshing,
+                onRefresh = viewModel::refresh,
+                state = pullState,
+                indicator = {
+                    BiliRefreshIndicator(
+                        state = pullState,
+                        isRefreshing = state.isRefreshing,
+                        modifier = Modifier.align(Alignment.TopCenter),
+                    )
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            ) {
             when {
                 state.items.isEmpty() && state.error != null && !state.isLoading -> {
                     Column(
@@ -258,7 +287,7 @@ fun FeedScreen(
                             }
                         }
 
-                        AnimatedVisibility(
+                        columnScope.AnimatedVisibility(
                             visible = state.items.isEmpty() && state.isLoading,
                             // Appear instantly (there is nothing underneath to cover), leave on a
                             // fade that overlaps the first cards' own entrance.
@@ -274,6 +303,7 @@ fun FeedScreen(
                     }
                 }
             }
+            }
         }
     }
 
@@ -285,6 +315,52 @@ fun FeedScreen(
                 viewModel.blockSimilar(target)
                 dislikeTarget = null
             },
+        )
+    }
+}
+
+/**
+ * The feed's search entry: a compact, tappable search field for the app bar.
+ *
+ * A plain "搜索" text button was the first attempt and it read as a filter chip, not as the app's
+ * only way to find a specific video. A field-shaped capsule — leading magnifier, muted placeholder
+ * — is what users recognise as search, and it also states what can be searched for.
+ *
+ * It is a *button*, not a text input: typing happens on the search screen, where the keyboard,
+ * history and tabs live. Making it a real `TextField` here would mean two sources of truth for the
+ * query and a keyboard over the feed.
+ */
+@Composable
+private fun SearchEntryBar(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    Row(
+        modifier = modifier
+            .height(34.dp)
+            .clip(RoundedCornerShape(17.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+            .clickable(
+                interactionSource = interaction,
+                indication = LocalIndication.current,
+                onClick = onClick,
+            )
+            .padding(horizontal = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        VecIcon(
+            pathData = VecPaths.SEARCH,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            size = 15.dp,
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = "搜索视频、UP主",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

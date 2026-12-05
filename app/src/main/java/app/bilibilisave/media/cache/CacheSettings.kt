@@ -106,6 +106,22 @@ class CacheSettings private constructor(private val prefs: SharedPreferences) {
         set(value) = prefs.edit().putBoolean(KEY_UP_AVATAR, value).apply()
 
     /**
+     * Prefetch the account's favorite folders into the cache.
+     *
+     * Off by default: turning it on means "download what I collected", which can consume the whole
+     * quota on its own. When on, the worker walks the folders newest-first and feeds the same queue
+     * the feed refill uses, so the budget/eviction/playback-yield rules still apply.
+     */
+    var prefetchFavorites: Boolean
+        get() = prefs.getBoolean(KEY_PREFETCH_FAVORITES, false)
+        set(value) = prefs.edit().putBoolean(KEY_PREFETCH_FAVORITES, value).apply()
+
+    /** Prefetch 稍后再看. Same semantics as [prefetchFavorites]; both can be on at once. */
+    var prefetchToView: Boolean
+        get() = prefs.getBoolean(KEY_PREFETCH_TOVIEW, false)
+        set(value) = prefs.edit().putBoolean(KEY_PREFETCH_TOVIEW, value).apply()
+
+    /**
      * Whether the UI animates at all.
      *
      * Kept next to the cache policy because this is the only settings store the app has. Android's
@@ -152,6 +168,8 @@ class CacheSettings private constructor(private val prefs: SharedPreferences) {
         private const val KEY_UP_AVATAR = "cache_up_avatar"
         private const val KEY_DOWNLOAD_THREADS = "download_threads"
         private const val KEY_UI_MOTION = "ui_motion"
+        private const val KEY_PREFETCH_FAVORITES = "prefetch_favorites"
+        private const val KEY_PREFETCH_TOVIEW = "prefetch_toview"
 
         const val DEFAULT_COUNT = 8
         const val DEFAULT_MAX_DURATION = 20

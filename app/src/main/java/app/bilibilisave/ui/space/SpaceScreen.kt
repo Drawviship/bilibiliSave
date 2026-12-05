@@ -40,6 +40,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,6 +53,8 @@ import androidx.compose.ui.unit.sp
 import app.bilibilisave.core.model.Owner
 import app.bilibilisave.core.model.SpaceVideo
 import app.bilibilisave.core.model.formatCount
+import app.bilibilisave.core.net.BiliApiException
+import app.bilibilisave.data.AccountStore
 import app.bilibilisave.di.ServiceLocator
 import app.bilibilisave.media.cache.AvatarStore
 import app.bilibilisave.ui.motion.BouncingDots
@@ -61,6 +64,7 @@ import app.bilibilisave.ui.motion.ShimmerBlock
 import app.bilibilisave.ui.motion.StaggeredEnter
 import app.bilibilisave.ui.motion.pressScale
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.launch
 
 /**
  * An uploader's space: avatar, follower count and their video grid.
@@ -87,6 +91,44 @@ fun SpaceScreen(
     var page by remember { mutableIntStateOf(0) }
     var error by remember { mutableStateOf<String?>(null) }
     var hasMore by remember { mutableStateOf(true) }
+
+    // Follow state is deliberately nullable: null means "unknown" (logged out / request failed),
+    // in which case the button is hidden rather than showing a wrong 已关注.
+    var following by remember(mid) { mutableStateOf<Boolean?>(null) }
+    var followBusy by remember { mutableStateOf(false) }
+    var followNotice by remember { mutableStateOf<String?>(null) }
+    val ownMid = AccountStore.current.mid
+    val isSelf = ownMid > 0 && ownMid == mid
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(mid) {
+        if (ownMid <= 0 || isSelf) return@LaunchedEffect
+        following = ServiceLocator.api.relationState(mid)?.let { it == 2 || it == 6 }
+    }
+
+    fun toggleFollow() {
+        val target = following ?: return
+        if (followBusy) return
+        scope.launch {
+            followBusy = true
+            // Optimistic: the button must answer immediately; a failure rolls it back.
+            following = !target
+            runCatching { ServiceLocator.api.relationModify(mid, follow = !target) }
+                .onSuccess {
+                    followNotice = if (!target) "已关注" else "已取消关注"
+                }
+                .onFailure { throwable ->
+                    following = target
+                    followNotice = when {
+                        throwable is BiliApiException && throwable.isLoginRequired -> "请先登录"
+                        throwable is BiliApiException && throwable.isRiskControlled ->
+                            "被风控拦截（${throwable.code}）"
+                        else -> "操作失败，请重试"
+                    }
+                }
+            followBusy = false
+        }
+    }
 
     LaunchedEffect(mid) {
         loading = true
@@ -160,6 +202,11 @@ fun SpaceScreen(
                                 faceUrl = faceUrl,
                                 follower = follower,
                                 videoCount = videos.size,
+                                following = following,
+                                followBusy = followBusy,
+                                showFollowButton = !isSelf && following != null && ownMid > 0,
+                                onToggleFollow = { toggleFollow() },
+                                followNotice = followNotice,
                             )
                         }
                     }
@@ -238,48 +285,91 @@ private fun SpaceHeader(
     faceUrl: String?,
     follower: Long,
     videoCount: Int,
+    following: Boolean?,
+    followBusy: Boolean,
+    showFollowButton: Boolean,
+    onToggleFollow: () -> Unit,
+    followNotice: String?,
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        val cachedAvatar = remember(mid) { AvatarStore.read(mid) }
-        AsyncImage(
-            model = cachedAvatar ?: faceUrl,
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
+    Column {
+        Row(
             modifier = Modifier
-                .size(56.dp)
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.surfaceVariant),
-        )
-        Column(modifier = Modifier.padding(start = 12.dp)) {
-            Text(
-                text = name.ifBlank { "UP 主" },
-                color = MaterialTheme.colorScheme.onBackground,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                .fillMaxWidth()
+                .padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val cachedAvatar = remember(mid) { AvatarStore.read(mid) }
+            AsyncImage(
+                model = cachedAvatar ?: faceUrl,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceVariant),
             )
-            Row(modifier = Modifier.padding(top = 4.dp)) {
-                if (follower > 0) {
-                    Text(
-                        text = "${formatCount(follower)}粉丝",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontSize = 11.sp,
-                    )
-                }
-                if (videoCount > 0) {
-                    Text(
-                        text = " · 已加载 $videoCount 个投稿",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontSize = 11.sp,
-                    )
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(start = 12.dp),
+            ) {
+                Text(
+                    text = name.ifBlank { "UP 主" },
+                    color = MaterialTheme.colorScheme.onBackground,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(modifier = Modifier.padding(top = 4.dp)) {
+                    if (follower > 0) {
+                        Text(
+                            text = "${formatCount(follower)}粉丝",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    if (videoCount > 0) {
+                        Text(
+                            text = " · 已加载 $videoCount 个投稿",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 11.sp,
+                        )
+                    }
                 }
             }
+            if (showFollowButton) {
+                val followed = following == true
+                Text(
+                    text = if (followBusy) "…" else if (followed) "已关注" else "关注",
+                    color = if (followed) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        MaterialTheme.colorScheme.onPrimary
+                    },
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(
+                            if (followed) {
+                                MaterialTheme.colorScheme.surfaceVariant
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            },
+                        )
+                        .clickable(enabled = !followBusy, onClick = onToggleFollow)
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                )
+            }
+        }
+        followNotice?.let { text ->
+            Text(
+                text = text,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(bottom = 4.dp),
+            )
         }
     }
 }

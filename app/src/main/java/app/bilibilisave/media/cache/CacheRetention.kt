@@ -68,9 +68,12 @@ object CacheRetention {
         if (!VodCache.isInitialized() || keys.isEmpty()) return
         val now = System.currentTimeMillis()
         val seen = keys.toHashSet()
+        // Still listed in the user's favorites / 稍后再看: a much stronger keep-signal than "it was
+        // on the feed a day ago", so these entries never accumulate a miss streak.
+        val curated = CollectionPrefetch.watchedKeys
         for (meta in CachedMetaStore.all()) {
             CachedMetaStore.touch(meta.bvid) {
-                if (it.bvid in seen) {
+                if (it.bvid in seen || it.bvid in curated) {
                     it.copy(lastSeenAt = now, missStreak = 0)
                 } else if (it.lastSeenAt > 0L) {
                     // Only entries that were actually shown at some point can "slide off" the
@@ -110,8 +113,10 @@ object CacheRetention {
         val now = System.currentTimeMillis()
         val quota = CacheSettings.get(context).quotaBytes
         val history = WatchHistory.all()
+        val curated = CollectionPrefetch.watchedKeys
 
         fun rank(meta: CachedMeta): Int {
+            if (meta.bvid in curated) return 2
             val record = history[meta.bvid]
             if (record != null && now - record.watchedAt < PLAYED_GRACE_MS) return 3
             val unseenFor = now - meta.lastSeenAt
@@ -142,6 +147,7 @@ object CacheRetention {
         for ((meta, value) in candidates) {
             if (count <= MIN_KEEP) break
             if (value > 0 || meta.missStreak < MISS_LIMIT) continue
+            if (meta.bvid in curated) continue
             // A row with no `lastSeenAt` was never shown on the feed (or is legacy data); it must
             // not be reaped by the "slid off the feed" rule.
             if (meta.lastSeenAt <= 0L) continue
@@ -153,7 +159,7 @@ object CacheRetention {
         if (count > MAX_ENTRIES) {
             for ((meta, value) in candidates) {
                 if (count <= MAX_ENTRIES) break
-                if (value >= 3 || meta.bvid in gone) continue
+                if (value >= 3 || meta.bvid in gone || meta.bvid in curated) continue
                 drop(meta)
             }
         }

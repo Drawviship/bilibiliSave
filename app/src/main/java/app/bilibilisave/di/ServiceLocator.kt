@@ -10,12 +10,15 @@ import app.bilibilisave.core.net.WbiSigner
 import app.bilibilisave.core.model.FeedItem
 import app.bilibilisave.data.AccountStore
 import app.bilibilisave.data.BiliApi
+import app.bilibilisave.data.SearchHistory
 import app.bilibilisave.media.cache.CacheRetention
 import app.bilibilisave.media.cache.CacheSettings
 import app.bilibilisave.media.cache.CachedMetaStore
+import app.bilibilisave.media.cache.CollectionSnapshot
 import app.bilibilisave.media.cache.CommentStore
 import app.bilibilisave.media.cache.DanmakuStore
 import app.bilibilisave.media.cache.DislikeStore
+import app.bilibilisave.media.cache.LikeStore
 import app.bilibilisave.media.cache.PlaybackGuard
 import app.bilibilisave.media.cache.PrefetchQueue
 import app.bilibilisave.media.cache.PrefetchScheduler
@@ -83,7 +86,10 @@ object ServiceLocator {
             ThreadHintStore.init(app)
             WatchHistory.init(app)
             DislikeStore.init(app)
+            LikeStore.init(app)
             PrefetchQueue.init(app)
+            CollectionSnapshot.init(app)
+            SearchHistory.init(app)
             initialized = true
         }
     }

@@ -151,6 +151,7 @@ fun PlayerScreen(
     video: FeedItem,
     onBack: () -> Unit,
     onOpenSpace: (mid: Long, name: String, face: String?) -> Unit = { _, _, _ -> },
+    onOpenVideo: (FeedItem) -> Unit = {},
 ) {
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
@@ -220,6 +221,14 @@ fun PlayerScreen(
     var detail by remember { mutableStateOf<VideoDetail?>(null) }
     var detailLoading by remember { mutableStateOf(false) }
 
+    // --- related videos (bottom of the intro pane) ----------------------------------------
+    // Network-only by design: the list is not part of the offline cache. A failure is shown as
+    // one quiet line under the heading, never as an error card — the intro must stay readable
+    // offline, and "no suggestions" is not a failure the user can act on.
+    var related by remember { mutableStateOf<List<FeedItem>>(emptyList()) }
+    var relatedLoading by remember { mutableStateOf(false) }
+    var relatedMessage by remember { mutableStateOf<String?>(null) }
+
     // --- multi-part uploads ---------------------------------------------------------------
     // `pages` comes from the view payload; feed cards only know the first part's cid. The picker
     // is hidden for single-part videos, which is the overwhelming majority.
@@ -252,8 +261,10 @@ fun PlayerScreen(
     var threadLoading by remember { mutableStateOf(false) }
 
     // Shared with the pager so the tab strip and a horizontal swipe stay in sync, and with the
-    // stage-collapse logic below.
+    // stage-collapse logic below. The intro pane gets its own state for the same reason: it is
+    // scrollable too, and its scroll position has to collapse the video stage like the comments do.
     val commentListState = rememberLazyListState()
+    val introListState = rememberLazyListState()
 
     val videoKey = video.videoKey
     // Comments are addressed by aid; feed items carry it for the App source, and for BV-only
@@ -757,6 +768,34 @@ fun PlayerScreen(
         detailLoading = false
     }
 
+    // Related videos under the intro pane. Skipped while offline: the request would sit out its
+    // full timeout for a list that is deliberately not cached. `reloadKey` re-runs this when the
+    // connection comes back, like the description and comments do.
+    LaunchedEffect(videoKey, reloadKey) {
+        relatedLoading = true
+        relatedMessage = null
+        if (!ServiceLocator.isOnline()) {
+            relatedLoading = false
+            if (related.isEmpty()) relatedMessage = "离线了，联网后显示相关推荐"
+            return@LaunchedEffect
+        }
+        runCatching { ServiceLocator.api.relatedVideos(videoKey) }
+            .onSuccess { list ->
+                if (list.isEmpty()) {
+                    relatedMessage = "没有相关推荐"
+                } else {
+                    related = list
+                }
+            }
+            .onFailure {
+                android.util.Log.w("PlayerRelated", "related failed for $videoKey", it)
+                // Keep a previously loaded list on a refresh failure; only a cold failure shows
+                // the note.
+                if (related.isEmpty()) relatedMessage = "相关推荐加载失败"
+            }
+        relatedLoading = false
+    }
+
     // Comments: cached page 1 immediately, then the network replaces it; more pages on demand.
     LaunchedEffect(videoKey, commentOid, reloadKey) {
         // Cache first: it is keyed by `videoKey`, so it works even when the aid is unknown
@@ -909,15 +948,17 @@ fun PlayerScreen(
     // --- layout --------------------------------------------------------------------------
     val fullscreenActive = isFullscreen
 
-    // Scrolling the comment list pulls the video stage down to a 16:9 footprint, which is what
-    // Bilibili does on vertical uploads: reading comments and watching at the same time.
-    val stageCollapse by remember(commentListState) {
+    // Scrolling the visible pane pulls the video stage down to a 16:9 footprint, which is what
+    // Bilibili does on vertical uploads: reading the intro or the comments while still watching.
+    // The visible pane's own scroll state decides, so switching tabs restores whichever collapse
+    // that list implies (a tab left mid-scroll stays collapsed after a swipe).
+    val stageCollapse by remember {
         derivedStateOf {
-            if (selectedTab != PlayerTab.COMMENTS) return@derivedStateOf 0f
-            if (commentListState.firstVisibleItemIndex > 0) {
+            val state = if (selectedTab == PlayerTab.COMMENTS) commentListState else introListState
+            if (state.firstVisibleItemIndex > 0) {
                 1f
             } else {
-                (commentListState.firstVisibleItemScrollOffset / 260f).coerceIn(0f, 1f)
+                (state.firstVisibleItemScrollOffset / 260f).coerceIn(0f, 1f)
             }
         }
     }
@@ -1347,7 +1388,12 @@ fun PlayerScreen(
                         danmakuFromCache = danmakuFromCache,
                         playingFromCache = playingFromCache,
                         errorText = errorText,
+                        related = related,
+                        relatedLoading = relatedLoading,
+                        relatedMessage = relatedMessage,
+                        listState = introListState,
                         onOpenSpace = onOpenSpace,
+                        onOpenVideo = onOpenVideo,
                     )
 
                     PlayerTab.COMMENTS -> CommentPane(

@@ -2,6 +2,7 @@ package app.bilibilisave.ui.settings
 
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -60,12 +61,19 @@ import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsScreen(onOpenLogin: () -> Unit = {}) {
+fun SettingsScreen(
+    onOpenLogin: () -> Unit = {},
+    onOpenFavorites: () -> Unit = {},
+    onOpenToView: () -> Unit = {},
+    onOpenFollowings: () -> Unit = {},
+) {
     val settings = ServiceLocator.settings
     val account by AccountStore.account.collectAsState()
     val scope = rememberCoroutineScope()
     var autoPrefetch by remember { mutableStateOf(settings.autoPrefetch) }
     var wifiOnly by remember { mutableStateOf(settings.wifiOnly) }
+    var prefetchFavorites by remember { mutableStateOf(settings.prefetchFavorites) }
+    var prefetchToView by remember { mutableStateOf(settings.prefetchToView) }
     var count by remember { mutableIntStateOf(settings.prefetchCount) }
     var maxDuration by remember { mutableIntStateOf(settings.maxDurationMinutes) }
     var downloadThreads by remember { mutableIntStateOf(settings.downloadThreads) }
@@ -123,6 +131,26 @@ fun SettingsScreen(onOpenLogin: () -> Unit = {}) {
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
+            SectionTitle("我的内容")
+
+            NavRow(
+                title = "收藏夹",
+                subtitle = "按收藏夹浏览、取消收藏；可在播放页直接收藏",
+                onClick = onOpenFavorites,
+            )
+            NavRow(
+                title = "稍后再看",
+                subtitle = "账号里的待看清单，带观看进度",
+                onClick = onOpenToView,
+            )
+            NavRow(
+                title = "关注的UP主",
+                subtitle = "关注的 UP 列表，点进空间看投稿、关注/取关",
+                onClick = onOpenFollowings,
+            )
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
             SectionTitle("推荐流")
 
             OptionRow(
@@ -174,6 +202,28 @@ fun SettingsScreen(onOpenLogin: () -> Unit = {}) {
                 onCheckedChange = {
                     wifiOnly = it
                     settings.wifiOnly = it
+                },
+            )
+
+            SwitchRow(
+                title = "自动缓存收藏夹",
+                subtitle = "把收藏夹里的视频当作预取源，按收藏时间从新到旧下载；和推荐流共用同一份配额与预算。默认关闭",
+                checked = prefetchFavorites,
+                onCheckedChange = {
+                    prefetchFavorites = it
+                    settings.prefetchFavorites = it
+                    ServiceLocator.ensureBackgroundFill()
+                },
+            )
+
+            SwitchRow(
+                title = "自动缓存稍后再看",
+                subtitle = "把稍后再看里的视频当作预取源（已看过的也包含，方便重看）；和推荐流共用配额。默认关闭",
+                checked = prefetchToView,
+                onCheckedChange = {
+                    prefetchToView = it
+                    settings.prefetchToView = it
+                    ServiceLocator.ensureBackgroundFill()
                 },
             )
 
@@ -477,6 +527,29 @@ private fun InfoRow(label: String, value: String) {
             color = MaterialTheme.colorScheme.onBackground,
             fontSize = 12.sp,
             modifier = Modifier.padding(start = 12.dp),
+        )
+    }
+}
+
+/** A settings row that opens another screen instead of flipping a value. */
+@Composable
+private fun NavRow(title: String, subtitle: String, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, color = MaterialTheme.colorScheme.onBackground, fontSize = 14.sp)
+            Text(subtitle, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
+        }
+        Text(
+            text = "›",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontSize = 16.sp,
+            modifier = Modifier.padding(start = 8.dp),
         )
     }
 }

@@ -43,7 +43,12 @@ object PrefetchScheduler {
     fun ensureScheduled(context: Context, force: Boolean = false) {
         if (!VodCache.isInitialized()) return
         val settings = CacheSettings.get(context)
-        if (!settings.autoPrefetch) return
+        // The collection sources are independent of the feed switch: a user who only wants
+        // "my favorites, offline" must not have to keep recommendation prefetching on.
+        val anySourceEnabled = settings.autoPrefetch ||
+            settings.prefetchFavorites ||
+            settings.prefetchToView
+        if (!anySourceEnabled) return
         val budget = PrefetchBudget.snapshot(context)
         if (!budget.hasRoom) {
             if (force) Log.i(TAG, "skip: no room (${PrefetchBudget.describe(context)})")

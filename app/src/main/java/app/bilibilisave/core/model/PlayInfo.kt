@@ -43,6 +43,9 @@ data class DashVideo(
 ) {
     val url: String get() = baseUrlCamel.ifBlank { baseUrlSnake }
     val backups: List<String> get() = backupUrlCamel.ifEmpty { backupUrlSnake }
+
+    /** See [preferredCdnUrl]. */
+    val preferredUrl: String get() = preferredCdnUrl(url, backups)
 }
 
 @Serializable
@@ -58,6 +61,9 @@ data class DashAudio(
 ) {
     val url: String get() = baseUrlCamel.ifBlank { baseUrlSnake }
     val backups: List<String> get() = backupUrlCamel.ifEmpty { backupUrlSnake }
+
+    /** See [preferredCdnUrl]. */
+    val preferredUrl: String get() = preferredCdnUrl(url, backups)
 }
 
 @Serializable
@@ -68,3 +74,56 @@ data class Durl(
     val url: String = "",
     @SerialName("backup_url") val backupUrl: List<String> = emptyList(),
 )
+
+/**
+ * Picks the playable DASH video track.
+ *
+ * Tallest quality first, AVC preferred (widest decoder support). Among tracks that are otherwise
+ * equal, one whose `baseUrl` is already a regular CDN wins over a P2P one: P2P nodes are refused
+ * on some networks, and the server usually lists a sibling track at the same quality served from
+ * a normal CDN.
+ */
+fun pickDashVideo(info: PlayInfo): DashVideo? {
+    val videos = info.dash?.video.orEmpty().filter { it.url.isNotBlank() }
+    if (videos.isEmpty()) return null
+    val tallestHeight = videos.maxOf { it.height }
+    val tallest = videos.filter { it.height == tallestHeight }
+    val candidates = tallest.filter { it.codecid == DASH_CODEC_AVC }.ifEmpty { tallest }
+    return candidates.firstOrNull { it.preferredUrl == it.url } ?: candidates.first()
+}
+
+private const val DASH_CODEC_AVC = 7
+
+/** Picks the audio track: Bilibili lists one per quality, and the highest id is the best one. */
+fun pickDashAudio(info: PlayInfo): DashAudio? =
+    info.dash?.audio.orEmpty().filter { it.url.isNotBlank() }.maxByOrNull { it.id }
+
+/**
+ * `.mcdn.bilivideo.` marks Bilibili's P2P CDN. Those nodes are unreachable on some networks
+ * (the connect is refused, or it hangs for the full 15s timeout), which reads exactly like
+ * "this video takes forever to load".
+ */
+private const val P2P_CDN_MARKER = ".mcdn.bilivideo."
+
+/**
+ * Picks the host to actually request.
+ *
+ * `playurl` returns several equivalent URLs per track (`baseUrl` + `backupUrl`), and the order it
+ * gives them is not a reliability order: one request can put a P2P node
+ * (`xy58x144x119x145xy.mcdn.bilivideo.cn:8082`) first, another a new edge host
+ * (`*.edge.mountaintoys.cn:4483`) that also refuses connections on some networks. The classic
+ * `*.bilivideo.com` CDN is tried first, other hosts second, and P2P last.
+ */
+private fun preferredCdnUrl(url: String, backups: List<String>): String =
+    (listOf(url) + backups)
+        .filter { it.isNotBlank() }
+        .distinct()
+        .minByOrNull { it.cdnRank() }
+        ?: url
+
+/** Lower rank = tried earlier; see [preferredCdnUrl]. */
+private fun String.cdnRank(): Int = when {
+    contains(P2P_CDN_MARKER) -> 2
+    contains(".bilivideo.com") -> 0
+    else -> 1
+}

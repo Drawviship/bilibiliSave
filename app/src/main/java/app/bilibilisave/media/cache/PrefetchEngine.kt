@@ -55,29 +55,41 @@ object PrefetchEngine {
         DownloadMeter.begin(job.title ?: job.bvid)
         val now = System.currentTimeMillis()
         try {
-            val info = api.playUrl(job.bvid, job.cid)
+            // Favorites / watch-later list endpoints expose no cid, so collection jobs arrive with
+            // cid = 0. Resolve it once here and use that value for every cache key: resolving it
+            // later would leave the audio/video keys pointing at a different "video".
+            var cid = job.cid
+            if (cid <= 0) {
+                cid = runCatching { api.videoDetail(job.bvid).pages.firstOrNull()?.cid ?: 0L }
+                    .getOrDefault(0L)
+                if (cid <= 0) {
+                    Log.w(TAG, "cannot resolve cid for ${job.bvid}")
+                    return false
+                }
+            }
+            val info = api.playUrl(job.bvid, cid)
             val video = VodCache.pickVideo(info)
             if (video == null) {
                 Log.w(TAG, "no video track for ${job.bvid}")
                 return false
             }
-            val videoKey = VodCache.videoKey(job.bvid, job.cid, video.id)
+            val videoKey = VodCache.videoKey(job.bvid, cid, video.id)
             VodCache.protectKey(videoKey)
             protectedKeys += videoKey
 
             val audio = VodCache.pickAudio(info)
             val audioKey = audio?.let {
-                VodCache.audioKey(job.bvid, job.cid, it.id).also { key ->
+                VodCache.audioKey(job.bvid, cid, it.id).also { key ->
                     VodCache.protectKey(key)
                     protectedKeys += key
                 }
             }
-            val audioUrl = audio?.url
+            val audioUrl = audio?.preferredUrl
 
             // Ask both CDNs for their sizes at once: the total drives the progress line, and the
             // downloader uses the same probe to decide whether byte ranges are honoured at all.
             val (videoProbe, audioProbe) = coroutineScope {
-                val videoJob = async { TrackDownloader.probe(client, video.url) }
+                val videoJob = async { TrackDownloader.probe(client, video.preferredUrl) }
                 val audioJob = audioUrl?.let { url -> async { TrackDownloader.probe(client, url) } }
                 videoJob.await() to audioJob?.await()
             }
@@ -95,7 +107,7 @@ object PrefetchEngine {
             )
 
             if (threads <= 1 || audioUrl == null || audioKey == null) {
-                TrackDownloader.download(client, video.url, videoKey, videoProbe, 1) {
+                TrackDownloader.download(client, video.preferredUrl, videoKey, videoProbe, 1) {
                     DownloadMeter.onBytes(it)
                 }
                 if (audioUrl != null && audioKey != null) {
@@ -108,7 +120,7 @@ object PrefetchEngine {
                     val videoJob = async {
                         TrackDownloader.download(
                             client,
-                            video.url,
+                            video.preferredUrl,
                             videoKey,
                             videoProbe,
                             parallelism = (threads - 1).coerceAtLeast(1),
@@ -127,15 +139,15 @@ object PrefetchEngine {
             CachedMetaStore.save(
                 CachedMeta(
                     bvid = job.bvid,
-                    cid = job.cid,
+                    cid = cid,
                     title = job.title,
                     cover = job.cover,
                     upName = job.upName,
                     // The app feed has no duration; fall back to what playurl reports.
                     duration = if (job.duration > 0) job.duration else info.timelength / 1000,
-                    videoUrl = video.url,
+                    videoUrl = video.preferredUrl,
                     videoKey = videoKey,
-                    audioUrl = audio?.url,
+                    audioUrl = audioUrl,
                     audioKey = audioKey,
                     qualityId = video.id,
                     height = video.height,
@@ -149,10 +161,10 @@ object PrefetchEngine {
 
             // Cache the comments together with the bytes: a cached video must be watchable —
             // and feel complete — with no network at all.
-            prefetchDanmaku(api, job.cid, job.duration.takeIf { it > 0 } ?: info.timelength / 1000)
+            prefetchDanmaku(api, cid, job.duration.takeIf { it > 0 } ?: info.timelength / 1000)
             prefetchDetailAndComments(api, job.bvid)
 
-            Log.i(TAG, "prefetched ${job.bvid}/${job.cid} (${video.height}p, ${video.codecs})")
+            Log.i(TAG, "prefetched ${job.bvid}/$cid (${video.height}p, ${video.codecs})")
             return true
         } catch (e: TrackDownloader.YieldToPlayback) {
             Log.i(TAG, "paused for playback ${job.bvid}")

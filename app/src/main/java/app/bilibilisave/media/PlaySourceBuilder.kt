@@ -1,5 +1,6 @@
 package app.bilibilisave.media
 
+import android.util.Log
 import androidx.media3.common.MediaItem
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.source.MediaSource
@@ -8,9 +9,10 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import app.bilibilisave.core.model.DashAudio
 import app.bilibilisave.core.model.DashVideo
 import app.bilibilisave.core.model.PlayInfo
+import app.bilibilisave.core.model.pickDashAudio
+import app.bilibilisave.core.model.pickDashVideo
 import app.bilibilisave.core.net.BiliConstants
 import okhttp3.OkHttpClient
-
 /**
  * Turns a DASH [PlayInfo] into something ExoPlayer can play.
  *
@@ -30,27 +32,23 @@ object PlaySourceBuilder {
             )
 
     /** Prefers AVC (codecid 7) at the highest height, then falls back to the tallest track. */
-    fun pickVideo(info: PlayInfo): DashVideo? {
-        val videos = info.dash?.video.orEmpty().filter { it.url.isNotBlank() }
-        if (videos.isEmpty()) return null
-        val maxHeight = videos.maxOf { it.height }
-        val tallest = videos.filter { it.height == maxHeight }
-        return tallest.firstOrNull { it.codecid == CODEC_AVC } ?: tallest.first()
-    }
+    fun pickVideo(info: PlayInfo): DashVideo? = pickDashVideo(info)
 
-    fun pickAudio(info: PlayInfo): DashAudio? =
-        info.dash?.audio.orEmpty().filter { it.url.isNotBlank() }.maxByOrNull { it.id }
+    fun pickAudio(info: PlayInfo): DashAudio? = pickDashAudio(info)
 
     fun build(info: PlayInfo, client: OkHttpClient): MediaSource? {
         val dataSource = dataSourceFactory(client)
         val video = pickVideo(info)
         if (video != null) {
+            // Logged without the signed query: which CDN a video resolved to is the first thing
+            // to check when a specific video takes 15s to start while others are instant.
+            Log.i(TAG, "video host=${video.preferredUrl.substringBefore('?').take(120)}")
             val videoSource = ProgressiveMediaSource.Factory(dataSource)
-                .createMediaSource(MediaItem.fromUri(video.url))
+                .createMediaSource(MediaItem.fromUri(video.preferredUrl))
             val audio = pickAudio(info)
             return if (audio != null) {
                 val audioSource = ProgressiveMediaSource.Factory(dataSource)
-                    .createMediaSource(MediaItem.fromUri(audio.url))
+                    .createMediaSource(MediaItem.fromUri(audio.preferredUrl))
                 MergingMediaSource(videoSource, audioSource)
             } else {
                 videoSource
@@ -62,5 +60,5 @@ object PlaySourceBuilder {
             .createMediaSource(MediaItem.fromUri(durl.url))
     }
 
-    private const val CODEC_AVC = 7
+    private const val TAG = "PlaySource"
 }

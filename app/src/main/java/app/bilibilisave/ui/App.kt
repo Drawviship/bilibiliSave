@@ -33,6 +33,8 @@ import app.bilibilisave.core.model.FeedItem
 import app.bilibilisave.core.model.Owner
 import app.bilibilisave.media.cache.CachedMeta
 import app.bilibilisave.ui.cache.CacheManagerScreen
+import app.bilibilisave.ui.collection.FavoritesScreen
+import app.bilibilisave.ui.collection.ToViewScreen
 import app.bilibilisave.ui.download.DownloadScreen
 import app.bilibilisave.ui.feed.FeedScreen
 import app.bilibilisave.ui.history.HistoryScreen
@@ -42,6 +44,8 @@ import app.bilibilisave.ui.motion.fadeThrough
 import app.bilibilisave.ui.motion.popTransition
 import app.bilibilisave.ui.motion.pushTransition
 import app.bilibilisave.ui.player.PlayerScreen
+import app.bilibilisave.ui.search.SearchScreen
+import app.bilibilisave.ui.space.FollowingsScreen
 import app.bilibilisave.ui.space.SpaceScreen
 import app.bilibilisave.ui.space.toFeedItem
 import app.bilibilisave.ui.settings.SettingsScreen
@@ -64,6 +68,18 @@ private sealed interface Screen {
 
     /** The download queue; pushed above the tabs so it keeps the cache page underneath. */
     object Downloads : Screen
+
+    /** Search — the only active content entry; pushed from the feed's app bar. */
+    object Search : Screen
+
+    /** Favorite folders and their contents. */
+    object Favorites : Screen
+
+    /** 稍后再看. */
+    object ToView : Screen
+
+    /** Uploaders this account follows. */
+    object Followings : Screen
 }
 
 /**
@@ -155,6 +171,9 @@ fun BiliSaveAppRoot() {
                         onOpenSpace = { mid, name, face ->
                             if (mid > 0) push(Screen.Space(mid, name, face))
                         },
+                        // The related list under the intro opens the tapped video on top of the
+                        // current one, so back returns to the video that suggested it.
+                        onOpenVideo = { push(Screen.Player(it)) },
                     )
                 }
 
@@ -171,6 +190,42 @@ fun BiliSaveAppRoot() {
 
                 Screen.Downloads -> {
                     DownloadScreen(onBack = pop)
+                }
+
+                Screen.Search -> {
+                    SearchScreen(
+                        onBack = pop,
+                        onOpenVideo = { push(Screen.Player(it)) },
+                        onOpenSpace = { mid, name, face ->
+                            if (mid > 0) push(Screen.Space(mid, name, face))
+                        },
+                    )
+                }
+
+                Screen.Favorites -> {
+                    FavoritesScreen(
+                        onBack = pop,
+                        onOpenVideo = { push(Screen.Player(it)) },
+                        onOpenLogin = { push(Screen.Login) },
+                    )
+                }
+
+                Screen.ToView -> {
+                    ToViewScreen(
+                        onBack = pop,
+                        onOpenVideo = { push(Screen.Player(it)) },
+                        onOpenLogin = { push(Screen.Login) },
+                    )
+                }
+
+                Screen.Followings -> {
+                    FollowingsScreen(
+                        onBack = pop,
+                        onOpenSpace = { mid, name, face ->
+                            if (mid > 0) push(Screen.Space(mid, name, face))
+                        },
+                        onOpenLogin = { push(Screen.Login) },
+                    )
                 }
 
                 null -> {
@@ -215,6 +270,7 @@ private fun Tabs(
                     0 -> FeedScreen(
                         refreshKey = feedRefreshKey,
                         onItemClick = { onPush(Screen.Player(it)) },
+                        onOpenSearch = { onPush(Screen.Search) },
                     )
 
                     1 -> CacheManagerScreen(
@@ -224,7 +280,12 @@ private fun Tabs(
 
                     2 -> HistoryScreen(onOpenVideo = { onPush(Screen.Player(it)) })
 
-                    else -> SettingsScreen(onOpenLogin = { onPush(Screen.Login) })
+                    else -> SettingsScreen(
+                        onOpenLogin = { onPush(Screen.Login) },
+                        onOpenFavorites = { onPush(Screen.Favorites) },
+                        onOpenToView = { onPush(Screen.ToView) },
+                        onOpenFollowings = { onPush(Screen.Followings) },
+                    )
                 }
             }
         }

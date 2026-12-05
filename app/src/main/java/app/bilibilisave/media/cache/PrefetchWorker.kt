@@ -93,7 +93,16 @@ class PrefetchWorker(
                 if (room > 0) {
                     refills++
                     val limit = minOf(settings.prefetchCount, budget.capacity, room, REFILL_BATCH_MAX)
-                    if (limit > 0) refill(limit)
+                    if (limit > 0) {
+                        // The account's own lists come first: they are explicit user intent,
+                        // while the feed is a guess. Falling back to the feed keeps the queue
+                        // moving when the opt-in sources are off, empty or fully cached already —
+                        // but only when recommendation prefetching is actually enabled.
+                        val collectionQueued = runCatching {
+                            CollectionPrefetch.refill(applicationContext, ServiceLocator.api, limit)
+                        }.getOrElse { 0 }
+                        if (collectionQueued == 0 && settings.autoPrefetch) refill(limit)
+                    }
                 }
             }
 

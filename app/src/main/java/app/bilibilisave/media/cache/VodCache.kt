@@ -17,6 +17,8 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import app.bilibilisave.core.model.DashAudio
 import app.bilibilisave.core.model.DashVideo
 import app.bilibilisave.core.model.PlayInfo
+import app.bilibilisave.core.model.pickDashAudio
+import app.bilibilisave.core.model.pickDashVideo
 import app.bilibilisave.core.net.BiliConstants
 import okhttp3.OkHttpClient
 import java.io.File
@@ -37,6 +39,9 @@ object VodCache {
 
     private const val DIR_NAME = "vod_cache"
     private const val TAG = "VodCache"
+
+/** Shared with `PlaySourceBuilder`: one tag for "which CDN is this video playing from". */
+private const val PLAY_TAG = "PlaySource"
 
     /** Used only before [CacheSettings] is available; the real quota comes from [init]. */
     private val DEFAULT_MAX_BYTES = 3L * 1024 * 1024 * 1024
@@ -201,11 +206,21 @@ object VodCache {
      * The prefetcher is now the only writer, which keeps "what is on disk" equal to "what the
      * cache page lists".
      */
-    fun playingDataSourceFactory(client: OkHttpClient): CacheDataSource.Factory =
-        CacheDataSource.Factory()
+    fun playingDataSourceFactory(
+        client: OkHttpClient,
+        cdnCandidates: List<String> = emptyList(),
+    ): CacheDataSource.Factory {
+        val network: DataSource.Factory = upstreamFactory(client)
+        val upstream = if (cdnCandidates.size > 1) {
+            CdnFallbackDataSourceFactory(network, cdnCandidates)
+        } else {
+            network
+        }
+        return CacheDataSource.Factory()
             .setCache(cache)
-            .setUpstreamDataSourceFactory(upstreamFactory(client))
+            .setUpstreamDataSourceFactory(upstream)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+    }
 
     /**
      * Builds the playable source, routing both tracks through the cache.
@@ -223,20 +238,27 @@ object VodCache {
         val dataSource = playingDataSourceFactory(client)
         val video = pickVideo(info)
         if (video != null) {
+            // Logged without the signed query: which CDN a video resolved to is the first thing
+            // to check when one specific video takes 15s to start while others are instant.
+            Log.i(PLAY_TAG, "video host=${video.preferredUrl.substringBefore('?').take(120)}")
             val videoItem = MediaItem.Builder()
-                .setUri(video.url)
+                .setUri(video.preferredUrl)
                 .setCustomCacheKey(videoKey(bvid, cid, video.id))
                 .apply { if (metadata != null) setMediaMetadata(metadata) }
                 .build()
-            val videoSource = ProgressiveMediaSource.Factory(dataSource).createMediaSource(videoItem)
+            val videoSource = ProgressiveMediaSource.Factory(
+                playingDataSourceFactory(client, video.cdnCandidates()),
+            ).createMediaSource(videoItem)
             val audio = pickAudio(info)
             return if (audio != null) {
                 val audioItem = MediaItem.Builder()
-                    .setUri(audio.url)
+                    .setUri(audio.preferredUrl)
                     .setCustomCacheKey(audioKey(bvid, cid, audio.id))
                     .apply { if (metadata != null) setMediaMetadata(metadata) }
                     .build()
-                val audioSource = ProgressiveMediaSource.Factory(dataSource).createMediaSource(audioItem)
+                val audioSource = ProgressiveMediaSource.Factory(
+                    playingDataSourceFactory(client, audio.cdnCandidates()),
+                ).createMediaSource(audioItem)
                 MergingMediaSource(videoSource, audioSource)
             } else {
                 videoSource
@@ -414,16 +436,17 @@ object VodCache {
         return bytes
     }
 
-    fun pickVideo(info: PlayInfo): DashVideo? {
-        val videos = info.dash?.video.orEmpty().filter { it.url.isNotBlank() }
-        if (videos.isEmpty()) return null
-        val maxHeight = videos.maxOf { it.height }
-        val tallest = videos.filter { it.height == maxHeight }
-        return tallest.firstOrNull { it.codecid == CODEC_AVC } ?: tallest.first()
-    }
+    fun pickVideo(info: PlayInfo): DashVideo? = pickDashVideo(info)
 
-    fun pickAudio(info: PlayInfo): DashAudio? =
-        info.dash?.audio.orEmpty().filter { it.url.isNotBlank() }.maxByOrNull { it.id }
-
-    private const val CODEC_AVC = 7
+    fun pickAudio(info: PlayInfo): DashAudio? = pickDashAudio(info)
 }
+
+/**
+ * Every URL offered for this track, best host first. The fallback data source walks this list
+ * when the first candidate refuses to connect (see [CdnFallbackDataSourceFactory]).
+ */
+private fun DashVideo.cdnCandidates(): List<String> =
+    (listOf(preferredUrl, url) + backups).filter { it.isNotBlank() }.distinct()
+
+private fun DashAudio.cdnCandidates(): List<String> =
+    (listOf(preferredUrl, url) + backups).filter { it.isNotBlank() }.distinct()
