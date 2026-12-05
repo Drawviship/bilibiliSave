@@ -10,6 +10,11 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Saving a comment picture into Pictures/BiliSave. Android 10+ writes through MediaStore
+         and needs no permission at all; only the legacy path (26–28) needs this one. -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
 
     <!--
         `allowBackup` is deliberately false. The Bilibili session cookies (`SESSDATA` /

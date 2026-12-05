@@ -671,6 +671,30 @@ class BiliApi(
         )
     }
 
+    /**
+     * Likes or unlikes one comment (`/x/v2/reply/action`).
+     *
+     * **`action` is 1 / 0 here — not 1 / 2.** That is the opposite of [likeVideo], whose `like`
+     * field is an enum where `0` is rejected with `-400`; this endpoint is a plain flag where
+     * `action=0` *is* the cancel. Mixing the two conventions is the obvious way to end up with a
+     * button that lights up and never goes out, so the two functions deliberately do not share a
+     * helper.
+     *
+     * [oid] is the video's aid (comments are addressed by aid, not cid), [rpid] the comment id.
+     */
+    suspend fun likeComment(oid: Long, rpid: Long, like: Boolean) {
+        if (oid <= 0 || rpid <= 0) return
+        postForm(
+            path = "/x/v2/reply/action",
+            fields = mapOf(
+                "type" to "1",
+                "oid" to oid.toString(),
+                "rpid" to rpid.toString(),
+                "action" to if (like) "1" else "0",
+            ),
+        )
+    }
+
     /** An uploader's video list (`/x/space/wbi/arc/search`). */
     suspend fun spaceVideos(mid: Long, page: Int = 1, pageSize: Int = 25): List<SpaceVideo> =
         withFreshWbi {

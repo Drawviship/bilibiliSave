@@ -112,6 +112,14 @@ ui/           feed / player / cache / download / history / login / space / setti
     `PrefetchBudget` 也共用。`CollectionPrefetch.watchedKeys` 同时是 `CacheRetention` 的保留保护：
     只要还在列表里就不累计 `missStreak`，也不会被"滑出推荐流"和条目上限规则删掉（配额压力下
     仍可能被淘汰）。收藏夹按轮转取各夹的一页，稍后再看取第 1 页；开关关闭时对应保护立即释放。
+14. **评论图片只存 URL，字节不落盘**：`/x/v2/reply` 的 `content.pictures[]` 里只有 `img_src` 与
+    宽高（`img_src` 常是 `http://`，必须过 `normalizeImageUrl`，否则 `usesCleartextTraffic=false`
+    直接拒绝）。所以评论页码的缓存里只有引用，**预取不会下载图片**——`files/comments/` 存的是
+    JSON，一个图片评论几百 KB，塞进评论配额会把整页文字挤掉。缩略图和看图都走 Coil 的磁盘缓存
+    （默认开启），断网时只有看过的图片还在，缩略图会显示「图片未加载」。保存到相册走
+    `media/ImageSaver`：API 29+ 用 MediaStore（无需权限），API 26–28 才需要
+    `WRITE_EXTERNAL_STORAGE`（清单里已带 `maxSdkVersion=28`，由看图页在按下「保存」时申请）。
+    保存的是**重新下载的原图**，不是 Coil 缓存里那张缩图。
 
 ## 踩过的坑（按踩坑代价排序）
 
@@ -212,6 +220,19 @@ B 站开始掐。表现：约 10% 的视频只有简介没有评论。
   否则会拿另一个分P 的缓存字节去播（k 歌/教程类多P 视频必现）。
 - 后台播放元数据（通知标题/UP/封面）通过 `VodCache.buildMediaSource(..., metadata = ...)` 传进
   `MediaItem`；不传的话通知是一行空白。
+
+### 11. 点赞有两套完全不同的参数语义
+
+- 视频：`/x/web-interface/archive/like` 的 `like` 是 **1 = 赞，2 = 取消**，发 `0` 直接 `-400`
+  （`BiliApi.likeVideo` 的注释里记着这个坑）。
+- 评论：`/x/v2/reply/action` 的 `action` 是 **1 = 赞，0 = 取消**。
+
+两者不要抽成一个共用 helper，也不要"取反传 boolean"去猜服务端要哪个值。另外每条评论的
+"我赞过没有"来自 reply 对象的 `action` **位标志**（bit0；`like` 只是总数），所以判断一律用
+`Comment.isLiked`。点赞状态必须存在 `PlayerScreen` 的 `comments` / `threadReplies` 列表里，**不要**
+放在评论行内 `remember`：行是 LazyColumn item，滑出屏幕就被回收——这正是当年视频点赞"点得亮、
+取消不掉"的根因。点赞动画由行内的 `burstToken` 驱动（只有被接受的点击才 +1），别改成"状态变成
+已赞就播"，否则每次从服务端刷新列表都会重放一次。
 
 ## 未完成的方向
 

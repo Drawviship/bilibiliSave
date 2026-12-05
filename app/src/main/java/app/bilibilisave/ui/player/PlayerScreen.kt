@@ -108,6 +108,7 @@ import app.bilibilisave.core.model.FeedItem
 import app.bilibilisave.core.model.PlayInfo
 import app.bilibilisave.core.model.formatCount
 import app.bilibilisave.core.model.normalizeImageUrl
+import app.bilibilisave.core.net.BiliApiException
 import app.bilibilisave.di.ServiceLocator
 import app.bilibilisave.media.cache.CachedMeta
 import app.bilibilisave.media.cache.CachedMetaStore
@@ -305,6 +306,21 @@ fun PlayerScreen(
     var expandedThread by remember { mutableLongStateOf(0L) }
     var threadReplies by remember { mutableStateOf<List<Comment>>(emptyList()) }
     var threadLoading by remember { mutableStateOf(false) }
+
+    /** Transient sentence above the comment list when a like could not be submitted. */
+    var commentNotice by remember { mutableStateOf<String?>(null) }
+    /**
+     * Tap ordering per comment, used to ignore a stale like response. Deliberately a plain `HashMap`
+     * and not snapshot state: nothing on screen reads it, it only decides which coroutine may
+     * roll back.
+     */
+    val likeSeq = remember { HashMap<Long, Int>() }
+
+    LaunchedEffect(commentNotice) {
+        if (commentNotice == null) return@LaunchedEffect
+        delay(2800)
+        commentNotice = null
+    }
 
     // Shared with the pager so the tab strip and a horizontal swipe stay in sync, and with the
     // stage-collapse logic below. The intro pane gets its own state for the same reason: it is
@@ -761,6 +777,82 @@ fun PlayerScreen(
                 if (more.comments.isEmpty()) break
             }
         }
+    }
+
+    /**
+     * Applies a like/unlike to every list that may be showing [rpid] — the page of threads and the
+     * expanded thread's replies — moving the count by one at the same time.
+     *
+     * The lists live *here*, not in the rows: a row is a `LazyColumn` item, so `remember`-ing the
+     * state inside it loses the like as soon as the comment scrolls out of view (exactly the trap
+     * that made video 点赞 impossible to cancel). Both lists are updated because one comment appears
+     * in one of them, and we do not want to guess which.
+     */
+    fun applyCommentLike(rpid: Long, liked: Boolean) {
+        fun List<Comment>.updated(): List<Comment> = map { comment ->
+            if (comment.rpid != rpid || comment.isLiked == liked) return@map comment
+            comment.copy(
+                action = if (liked) comment.action or 1 else comment.action and 1.inv(),
+                like = (comment.like + if (liked) 1 else -1).coerceAtLeast(0),
+            )
+        }
+        comments = comments.updated()
+        threadReplies = threadReplies.updated()
+    }
+
+    /**
+     * 点赞 / 取消点赞 for a comment.
+     *
+     * Optimistic, like the video action bar: the thumb answers the finger, and the request carries
+     * the explicit target (`action=1` / `action=0`) rather than "toggle". A per-comment sequence
+     * number makes only the newest tap able to roll back, so a rapid like → unlike settles on the
+     * last intent instead of letting the first failure undo the second tap.
+     *
+     * Returns false when the tap was refused locally (not logged in, offline, no aid): the caller
+     * uses that to decide whether to play the celebration animation.
+     */
+    fun toggleCommentLike(comment: Comment): Boolean {
+        val target = !comment.isLiked
+        when {
+            // The csrf cookie, not the cached profile: `postForm` needs exactly this token, and
+            // `AccountStore` is filled asynchronously on a cold start — checking the profile would
+            // tell a logged-in user "请先登录" during the first second after launch.
+            ServiceLocator.cookieJar["bili_jct"].isNullOrBlank() -> {
+                commentNotice = "请先登录后再点赞"
+                return false
+            }
+
+            !ServiceLocator.isOnline() -> {
+                commentNotice = "当前没有网络，点赞没有提交"
+                return false
+            }
+
+            commentOid <= 0 -> {
+                commentNotice = "缺少视频信息，暂时无法点赞"
+                return false
+            }
+        }
+        val seq = (likeSeq[comment.rpid] ?: 0) + 1
+        likeSeq[comment.rpid] = seq
+        commentNotice = null
+        applyCommentLike(comment.rpid, target)
+        scope.launch {
+            runCatching { ServiceLocator.api.likeComment(commentOid, comment.rpid, target) }
+                .onFailure { error ->
+                    // A newer tap owns this comment now; it will settle the state itself.
+                    if (likeSeq[comment.rpid] != seq) return@onFailure
+                    applyCommentLike(comment.rpid, !target)
+                    commentNotice = when {
+                        error is BiliApiException && error.isLoginRequired -> "登录已失效，请重新登录"
+                        error is BiliApiException && error.isRiskControlled ->
+                            "被风控拦截（${error.code}）"
+
+                        !ServiceLocator.isOnline() -> "当前没有网络，点赞没有提交"
+                        else -> "点赞失败，请重试"
+                    }
+                }
+        }
+        return true
     }
 
     // Description: cached copy first so an offline video still shows its 简介, then refreshed.
@@ -1542,6 +1634,8 @@ fun PlayerScreen(
                         expandedThread = expandedThread,
                         threadReplies = threadReplies,
                         threadLoading = threadLoading,
+                        onToggleLike = { toggleCommentLike(it) },
+                        notice = commentNotice,
                     )
                 }
             }

@@ -3,15 +3,21 @@ package app.bilibilisave.ui.player
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -41,6 +47,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
@@ -58,6 +65,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -65,19 +74,26 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.bilibilisave.core.model.Comment
+import app.bilibilisave.core.model.CommentPicture
 import app.bilibilisave.core.model.FeedItem
 import app.bilibilisave.core.model.VideoDetail
 import app.bilibilisave.core.model.formatCount
 import app.bilibilisave.core.model.formatDuration
 import app.bilibilisave.media.cache.AvatarStore
+import app.bilibilisave.ui.components.BiliIcons
+import app.bilibilisave.ui.components.VecIcon
 import app.bilibilisave.ui.motion.BouncingDots
 import app.bilibilisave.ui.motion.LocalMotion
 import app.bilibilisave.ui.motion.Motion
+import app.bilibilisave.ui.motion.pressScale
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 
 /** Which pane is showing under the video. */
 enum class PlayerTab { INTRO, COMMENTS }
@@ -545,6 +561,9 @@ fun CommentPane(
     expandedThread: Long,
     threadReplies: List<Comment>,
     threadLoading: Boolean,
+    onToggleLike: (Comment) -> Boolean,
+    /** Transient failure sentence ("请先登录", "当前没有网络", …); null when there is nothing to say. */
+    notice: String?,
     modifier: Modifier = Modifier,
 ) {
     if (comments.isEmpty()) {
@@ -586,6 +605,13 @@ fun CommentPane(
     val currentHasMore by rememberUpdatedState(hasMore)
     val currentLoadingMore by rememberUpdatedState(loadingMore)
     val currentOnLoadMore by rememberUpdatedState(onLoadMore)
+
+    // Full-screen picture viewer state. It lives in the comment pane — not in the player screen —
+    // because the pictures belong to this list, and the dialog must disappear with it when the
+    // user swipes over to 简介.
+    var viewerPictures by remember { mutableStateOf<List<CommentPicture>>(emptyList()) }
+    var viewerIndex by remember { mutableIntStateOf(0) }
+
     LaunchedEffect(listState) {
         snapshotFlow {
             val info = listState.layoutInfo
@@ -615,6 +641,23 @@ fun CommentPane(
             bottom = 24.dp,
         ),
     ) {
+        // Sticky, not a plain item: a failed like must be visible even when the user is deep in a
+        // long comment list — it is the answer to a tap they just made, not a line to scroll back to.
+        if (notice != null) {
+            stickyHeader(key = "like-notice") {
+                Text(
+                    text = notice,
+                    color = Color.White,
+                    fontSize = 10.sp,
+                    modifier = Modifier
+                        .padding(bottom = 6.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(MaterialTheme.colorScheme.error.copy(alpha = 0.92f))
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+        }
+
         if (fromCache) {
             item(key = "cache-notice") {
                 Text(
@@ -633,6 +676,11 @@ fun CommentPane(
                 threadReplies = if (expandedThread == comment.rpid) threadReplies else emptyList(),
                 threadLoading = expandedThread == comment.rpid && threadLoading,
                 onOpenThread = { onOpenThread(comment) },
+                onToggleLike = onToggleLike,
+                onOpenImage = { pictures, index ->
+                    viewerPictures = pictures
+                    viewerIndex = index
+                },
             )
         }
 
@@ -670,6 +718,14 @@ fun CommentPane(
             }
         }
     }
+
+    if (viewerPictures.isNotEmpty()) {
+        CommentImageViewer(
+            pictures = viewerPictures,
+            initialIndex = viewerIndex,
+            onDismiss = { viewerPictures = emptyList() },
+        )
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -680,6 +736,8 @@ private fun CommentRow(
     threadReplies: List<Comment>,
     threadLoading: Boolean,
     onOpenThread: () -> Unit,
+    onToggleLike: (Comment) -> Boolean,
+    onOpenImage: (pictures: List<CommentPicture>, index: Int) -> Unit,
 ) {
     // Avatars are not cached on disk (they are pure decoration and would bloat the comment
     // cache), so offline they simply fail. When that happens the slot is removed entirely
@@ -687,6 +745,11 @@ private fun CommentRow(
     var avatarFailed by remember(comment.rpid) { mutableStateOf(false) }
     val motion = LocalMotion.current
     val bringIntoView = remember { BringIntoViewRequester() }
+    // Entries without a source URL cannot be shown or saved; dropping them here keeps the
+    // thumbnail index and the viewer's page index in sync.
+    val pictures = remember(comment.rpid, comment.pictures) {
+        comment.pictures.filter { !it.url.isNullOrBlank() }
+    }
 
     // Freeze the thread's content while it is collapsing. The parent clears `threadReplies` as soon
     // as the thread is closed, and the exit animation keeps composing for another ~210ms — without
@@ -757,22 +820,30 @@ private fun CommentRow(
                         fontWeight = FontWeight.Bold,
                     )
                 }
-                if (comment.isUpLiked) {
-                    Text(
-                        text = "  UP主觉得很赞",
-                        color = MaterialTheme.colorScheme.primary,
-                        fontSize = 9.sp,
-                    )
-                }
             }
 
-            Text(
-                text = comment.message,
-                color = MaterialTheme.colorScheme.onBackground,
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
-                modifier = Modifier.padding(top = 4.dp),
-            )
+            val messageText = comment.message.trim()
+            // Older payloads send the literal `[图片]` as the message of a picture-only comment;
+            // printing it above the actual picture is pure noise.
+            val showMessage =
+                messageText.isNotEmpty() && !(pictures.isNotEmpty() && messageText == "[图片]")
+            if (showMessage) {
+                Text(
+                    text = comment.message,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+
+            if (pictures.isNotEmpty()) {
+                CommentImageStrip(
+                    pictures = pictures,
+                    compact = false,
+                    onOpen = { index -> onOpenImage(pictures, index) },
+                )
+            }
 
             Row(
                 modifier = Modifier.padding(top = 6.dp),
@@ -783,13 +854,12 @@ private fun CommentRow(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontSize = 10.sp,
                 )
-                if (comment.like > 0) {
-                    Text(
-                        text = "  ·  赞 ${formatCount(comment.like.toLong())}",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontSize = 10.sp,
-                    )
-                }
+                CommentLikeButton(
+                    comment = comment,
+                    compact = false,
+                    onToggle = { onToggleLike(comment) },
+                    modifier = Modifier.padding(start = 6.dp),
+                )
                 if (comment.count > 0) {
                     Text(
                         text = "  ·  ",
@@ -805,6 +875,11 @@ private fun CommentRow(
                         expanded = threadExpanded,
                         onClick = onOpenThread,
                     )
+                }
+                if (comment.isUpLiked) {
+                    // Last on purpose: the tag is decoration, the thread toggle is the control, so
+                    // an unusually long line clips the tag rather than an actionable button.
+                    UpLikedTag(compact = false, modifier = Modifier.padding(start = 8.dp))
                 }
             }
 
@@ -826,6 +901,8 @@ private fun CommentRow(
                         replies = shownReplies,
                         loading = shownLoading,
                         emptySettled = emptySettled,
+                        onToggleLike = onToggleLike,
+                        onOpenImage = onOpenImage,
                     )
                     CollapseThreadBar(onClick = onOpenThread)
                 }
@@ -897,7 +974,13 @@ private fun CollapseThreadBar(onClick: () -> Unit) {
  * loading for half a second.
  */
 @Composable
-private fun ThreadReplies(replies: List<Comment>, loading: Boolean, emptySettled: Boolean) {
+private fun ThreadReplies(
+    replies: List<Comment>,
+    loading: Boolean,
+    emptySettled: Boolean,
+    onToggleLike: (Comment) -> Boolean,
+    onOpenImage: (pictures: List<CommentPicture>, index: Int) -> Unit,
+) {
     val motion = LocalMotion.current
     val accentLine = MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
     Column(modifier = Modifier.padding(top = 2.dp)) {
@@ -933,7 +1016,12 @@ private fun ThreadReplies(replies: List<Comment>, loading: Boolean, emptySettled
             }
         } else {
             replies.forEach { reply ->
-                ThreadReplyRow(reply = reply, lineColor = accentLine)
+                ThreadReplyRow(
+                    reply = reply,
+                    lineColor = accentLine,
+                    onToggleLike = onToggleLike,
+                    onOpenImage = onOpenImage,
+                )
             }
 
             if (loading) {
@@ -955,8 +1043,16 @@ private fun ThreadReplies(replies: List<Comment>, loading: Boolean, emptySettled
 }
 
 @Composable
-private fun ThreadReplyRow(reply: Comment, lineColor: Color) {
+private fun ThreadReplyRow(
+    reply: Comment,
+    lineColor: Color,
+    onToggleLike: (Comment) -> Boolean,
+    onOpenImage: (pictures: List<CommentPicture>, index: Int) -> Unit,
+) {
     var avatarFailed by remember(reply.rpid) { mutableStateOf(false) }
+    val pictures = remember(reply.rpid, reply.pictures) {
+        reply.pictures.filter { !it.url.isNullOrBlank() }
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -995,18 +1091,206 @@ private fun ThreadReplyRow(reply: Comment, lineColor: Color) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = reply.message,
-                color = MaterialTheme.colorScheme.onBackground,
-                fontSize = 12.sp,
-                lineHeight = 17.sp,
+            val messageText = reply.message.trim()
+            val showMessage =
+                messageText.isNotEmpty() && !(pictures.isNotEmpty() && messageText == "[图片]")
+            if (showMessage) {
+                Text(
+                    text = reply.message,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            if (pictures.isNotEmpty()) {
+                CommentImageStrip(
+                    pictures = pictures,
+                    compact = true,
+                    onOpen = { index -> onOpenImage(pictures, index) },
+                )
+            }
+            Row(
                 modifier = Modifier.padding(top = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = reply.timeText.ifBlank { formatPublishDate(reply.ctime) },
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 9.sp,
+                )
+                CommentLikeButton(
+                    comment = reply,
+                    compact = true,
+                    onToggle = { onToggleLike(reply) },
+                    modifier = Modifier.padding(start = 4.dp),
+                )
+                if (reply.isUpLiked) {
+                    UpLikedTag(compact = true, modifier = Modifier.padding(start = 6.dp))
+                }
+            }
+        }
+    }
+}
+
+/**
+ * "UP主觉得很赞" — the uploader's own approval of a comment, as a chip.
+ *
+ * It used to be a bare sentence after the nickname, which read as part of who wrote the comment and
+ * competed with the level badge for that line. A chip next to the like count says what it is: a
+ * badge about *this* comment, granted by the uploader (`up_action.like` from the server, and only
+ * true for the comments they actually liked).
+ */
+@Composable
+private fun UpLikedTag(compact: Boolean, modifier: Modifier = Modifier) {
+    val accent = MaterialTheme.colorScheme.primary
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(50))
+            .background(accent.copy(alpha = 0.12f))
+            .padding(horizontal = if (compact) 4.dp else 6.dp, vertical = 1.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        VecIcon(
+            pathData = BiliIcons.LIKE,
+            tint = accent,
+            size = if (compact) 8.dp else 9.dp,
+            viewBox = BiliIcons.LIKE_VIEWBOX,
+        )
+        Spacer(Modifier.width(2.dp))
+        Text(
+            text = "UP主觉得很赞",
+            color = accent,
+            fontSize = 9.sp,
+            maxLines = 1,
+        )
+    }
+}
+
+/**
+ * 点赞 control for one comment: the thumb plus its count, tinted and popped while liked.
+ *
+ * The *state* is [Comment.isLiked] / [Comment.like] from the parent list, not a `remember` here: a
+ * comment row is a `LazyColumn` item, so local state is forgotten the moment the row scrolls out of
+ * view — the exact trap that once made video 点赞 impossible to cancel. What is local is the
+ * celebration only: [LikeBurst] is a one-shot animation that must not replay on recomposition, so
+ * it is driven by a token that only a tap increments.
+ */
+@Composable
+private fun CommentLikeButton(
+    comment: Comment,
+    compact: Boolean,
+    onToggle: () -> Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val motion = LocalMotion.current
+    val liked = comment.isLiked
+    val interaction = remember { MutableInteractionSource() }
+    var burstToken by remember(comment.rpid) { mutableIntStateOf(0) }
+    val pop by animateFloatAsState(
+        targetValue = if (liked) 1f else 0f,
+        animationSpec = when {
+            !motion.animated -> snap()
+            // Overshoot only on the way in; unliking settles without bouncing, because a rebound
+            // there reads as a glitch rather than as a reward.
+            liked -> spring(dampingRatio = 0.42f, stiffness = Spring.StiffnessMedium)
+            else -> motion.tweenSpec(Motion.Quick, easing = Motion.Accelerate)
+        },
+        label = "commentLikePop",
+    )
+    val iconSize = if (compact) 13.dp else 15.dp
+    val tint = if (liked) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f)
+    }
+    Row(
+        modifier = modifier
+            .pressScale(interaction, pressedScale = 0.9f)
+            .clip(RoundedCornerShape(50))
+            .clickable(
+                interactionSource = interaction,
+                // No ripple: the thumb pops instead, and a ripple inside a 26dp box leaves a
+                // grey smudge behind the glyph.
+                indication = null,
+            ) {
+                // Only celebrate an accepted tap: a rejected one (logged out, offline) shows the
+                // parent's notice instead, and a burst there would be a lie.
+                if (onToggle() && !liked) burstToken++
+            }
+            .padding(horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            // 1.7× the icon: the burst particles need a little room outside the glyph, and drawing
+            // them outside the layout bounds would run over the timestamp next to it.
+            modifier = Modifier.size(iconSize * 1.7f),
+            contentAlignment = Alignment.Center,
+        ) {
+            VecIcon(
+                pathData = BiliIcons.LIKE,
+                tint = tint,
+                size = iconSize,
+                viewBox = BiliIcons.LIKE_VIEWBOX,
+                modifier = Modifier.graphicsLayer {
+                    val scale = 1f + 0.45f * pop
+                    scaleX = scale
+                    scaleY = scale
+                },
             )
-            Text(
-                text = reply.timeText.ifBlank { formatPublishDate(reply.ctime) },
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontSize = 9.sp,
-                modifier = Modifier.padding(top = 2.dp),
+            LikeBurst(
+                token = burstToken,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.matchParentSize(),
+            )
+        }
+        Text(
+            // "赞" when nobody has liked it yet, so the control still reads as an action and not as
+            // a broken counter at 0.
+            text = if (comment.like > 0) formatCount(comment.like.toLong()) else "赞",
+            color = tint,
+            fontSize = if (compact) 9.sp else 10.sp,
+            maxLines = 1,
+        )
+    }
+}
+
+/**
+ * The like celebration: a ring plus six particles thrown outwards over ~[Motion.Expand].
+ *
+ * The progress is read *inside* the draw lambda, so each frame re-rasterises this small layer
+ * instead of recomposing the comment row. [token] is bumped by a tap only — never by the state
+ * merely becoming liked — otherwise refreshing the list from the server would replay it.
+ */
+@Composable
+private fun LikeBurst(token: Int, color: Color, modifier: Modifier = Modifier) {
+    val motion = LocalMotion.current
+    val progress = remember { Animatable(1f) }
+    LaunchedEffect(token) {
+        if (token == 0 || !motion.animated) return@LaunchedEffect
+        progress.snapTo(0f)
+        progress.animateTo(1f, motion.tweenSpec(Motion.Expand, easing = Motion.Decelerate))
+    }
+    Canvas(modifier = modifier) {
+        val fraction = progress.value
+        if (fraction >= 1f) return@Canvas
+        val fade = (1f - fraction).coerceIn(0f, 1f)
+        val middle = center
+        val reach = size.minDimension * 0.46f * fraction
+        drawCircle(
+            color = color.copy(alpha = 0.45f * fade),
+            radius = size.minDimension * 0.2f + reach * 0.55f,
+            style = Stroke(width = 1.dp.toPx()),
+        )
+        for (i in 0 until 6) {
+            val angle = (i * 60.0 + 12.0) * PI / 180.0
+            drawCircle(
+                color = color.copy(alpha = 0.9f * fade),
+                radius = 1.3.dp.toPx() * (1f - fraction * 0.5f),
+                center = Offset(
+                    x = middle.x + cos(angle).toFloat() * reach,
+                    y = middle.y + sin(angle).toFloat() * reach,
+                ),
             )
         }
     }

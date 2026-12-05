@@ -62,6 +62,14 @@ data class Comment(
     /** Total replies in this thread (0 for replies inside a thread). */
     val count: Int = 0,
     val like: Int = 0,
+    /**
+     * This account's own vote, as reported by the server: `0` none, `1` liked (`2` = disliked on
+     * the web client). It is a bit flag, so "liked" is `action and 1`, not `action == 1`.
+     *
+     * Comes back as `0` when logged out, which is why the UI must not treat it as "known to be
+     * not liked" and disable itself — the tap is what asks the server.
+     */
+    val action: Int = 0,
     /** Unix seconds. */
     val ctime: Long = 0,
     val member: CommentMember? = null,
@@ -74,9 +82,13 @@ data class Comment(
     val authorName: String get() = member?.uname.orEmpty()
     val authorAvatar: String? get() = member?.avatarUrl
     val message: String get() = content?.message.orEmpty()
+    /** Pictures attached to the comment (image comments), already URL-normalised. */
+    val pictures: List<CommentPicture> get() = content?.pictures.orEmpty()
     val timeText: String get() = replyControl?.timeDesc.orEmpty()
     val level: Int get() = member?.levelInfo?.currentLevel ?: 0
     val isUpLiked: Boolean get() = upAction?.like == true
+    /** True when *this* account already liked the comment. */
+    val isLiked: Boolean get() = action and 1 != 0
     val threadEntryText: String get() = replyControl?.subReplyEntryText.orEmpty()
 }
 
@@ -93,7 +105,41 @@ data class CommentMember(
 @Serializable
 data class CommentContent(
     val message: String = "",
+    /**
+     * Image comments. `/x/v2/reply` returns the picture list inside `content`, alongside the text;
+     * a picture-only comment has an empty `message` (older payloads send the literal `[图片]`).
+     *
+     * Entries are plain URLs, so a cached comment page keeps the picture *references* — never the
+     * bytes. The image itself is fetched when it is shown, not by the prefetcher.
+     */
+    val pictures: List<CommentPicture> = emptyList(),
 )
+
+/** One picture inside a comment (`content.pictures[]`). */
+@Serializable
+data class CommentPicture(
+    @SerialName("img_src") val imgSrc: String = "",
+    @SerialName("img_width") val width: Int = 0,
+    @SerialName("img_height") val height: Int = 0,
+) {
+    /** Absolute https URL; null for an entry the server sent without a source. */
+    val url: String?
+        get() = imgSrc.takeIf { it.isNotBlank() }?.let(::normalizeImageUrl)
+
+    /**
+     * Display aspect ratio (width / height).
+     *
+     * Clamped because the reported size is untrusted: a 1×2000 panorama would otherwise be laid
+     * out as a one-pixel column, and a 5000×10 strip as a full-width sliver. The thumbnails crop
+     * (`ContentScale.Crop`), so clamping costs nothing visually.
+     */
+    val aspectRatio: Float
+        get() = if (width > 0 && height > 0) {
+            (width.toFloat() / height).coerceIn(0.5f, 2.5f)
+        } else {
+            4f / 3f
+        }
+}
 
 @Serializable
 data class ReplyControl(
