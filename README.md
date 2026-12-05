@@ -1,6 +1,6 @@
 # bilibiliSave
 
-`v0.7.4` · Android 26+ · Kotlin + Jetpack Compose · GPL-3.0
+`v0.7.6` · Android 26+ · Kotlin + Jetpack Compose · GPL-3.0
 
 一个 **Android 单端** 的 B 站第三方客户端。与常见竞品不同，它的核心特色不是「刷得更爽」，而是
 **推荐流驱动的自动预缓存**：后台沿着推荐流（从第 3 页起，避开首页那几屏）自己往后翻，把翻到的视频
@@ -40,7 +40,7 @@
 | 预取策略设置（开关/条数/时长上限/Wi-Fi/配额） | ✅ 生效（关掉后不再预取） |
 | 不感兴趣（本地屏蔽类似内容 + 上报 B 站） | ✅ 已实现（长按卡片） |
 | **搜索（视频 / UP主 + 本地历史 + 热搜）** | ✅ 已实现（推荐页顶栏「搜索」） |
-| **收藏夹（多夹切换、浏览、取消收藏）** | ✅ 已实现（推荐页「收藏」/ 设置页「我的内容」） |
+| **收藏夹（多夹切换、浏览、取消收藏）** | ✅ 已实现（入口在设置页「我的内容」；推荐页顶栏自 0.7.0 起只有搜索） |
 | **稍后再看（观看进度 + 移出）** | ✅ 已实现 |
 | **关注的UP主（列表 + 空间页关注/取关）** | ✅ 已实现 |
 | **播放页互动：点赞 / 投币 / 收藏 / 稍后再看 / 关注** | ✅ 已实现（简介页操作栏） |
@@ -53,8 +53,9 @@
 
 - Kotlin 2.4.21 + Jetpack Compose（Material3），单模块 `:app`，包内分层
 - Gradle 9.9.2 / AGP 9.5.2 / compileSdk 37.2 / minSdk 26 / targetSdk 36
-- media3 1.11.1：ExoPlayer + `SimpleCache` + `CacheDataSource`；预取不用 `CacheWriter`，
-  而是手写 `read` 循环逐块拷贝（便于按字节统计下载速度，见 `DownloadMeter`）
+- media3 1.11.1：ExoPlayer + `SimpleCache` + `CacheDataSource`；预取用
+  `CacheDataSource` 把视频轨切成 4MB 段并发写入、音频轨单流并行，下载速度由
+  `OkHttpDataSource` 的 `TransferListener` 统计（见 `DownloadMeter`）
 - OkHttp 5.5.1、kotlinx-serialization 1.13.0、Coil 3.6.3、ZXing core（本地生成登录二维码）
 - 未引入 Koin / Room（首版手工 ServiceLocator + SharedPreferences，后续替换）
 - 未引入 `protobuf-javalite` / `DanmakuFlameMaster`：弹幕 protobuf 手写解码、
@@ -149,7 +150,7 @@ app/src/main/java/app/bilibilisave/
   这两个 Unicode 符号在 Android 上分别落进 emoji 字体和普通字体，一个渲染成彩色方块、
   一个是单色三角，看起来不像一对；现在两者同处 20dp 画布、同色同圆角
 - **视频下方**：标题（最多 2 行）+ UP 主 + 状态 chips（弹幕数 / 离线可看），
-  高度压到最小；评论接入后这块会变成 B 站那样的 tab + 评论流
+  高度压到最小；再往下是简介 / 评论两个 tab（B 站同款的两段式结构）
 - **竖屏投稿不旋转**：全屏时只有横向视频转横屏；竖屏视频保持竖屏铺满，
   否则只会得到两边黑边、画面更小。播放器区域本身也按视频真实比例（`dimension`）选高度，
   上限约可用高度的 62%，下方 tab 永远留得住
@@ -178,9 +179,12 @@ app/src/main/java/app/bilibilisave/
 ## 弹幕
 
 - 接口 `/x/v2/dm/wbi/web/seg.so`（WBI 签名，`type=1&oid={cid}&pid={aid}&segment_index=N`），
-  按 6 分钟一段拉取，最多 4 段。实测 `pid` 可以省略/传 0，只有 `oid`（cid）是必需的
+  按 6 分钟一段拉取，最多 20 段（覆盖 2 小时视频；`PrefetchEngine.MAX_SEGMENTS` 与
+  `PlayerScreen.MAX_DANMAKU_SEGMENTS` 必须同步修改）。实测 `pid` 可以省略/传 0，只有 `oid`（cid）是必需的
 - 返回的是 protobuf，`core/model/Danmaku.kt` 里手写了 wire-format 解码器
-  （varint / length-delimited / fixed32 / fixed64），不引入 `protobuf-javalite` 与代码生成
+  （varint / length-delimited / fixed32 / fixed64），不引入 `protobuf-javalite` 与代码生成。
+  段长度是不受信输入（CDN 错误页、写了一半的文件都会到这里），所以解码器校验每一段边界，
+  畸形段丢弃而不是让整段弹幕静默消失
 - 渲染用 Compose `Canvas` + `withFrameNanos` 逐帧驱动，位置直接读 `ExoPlayer.currentPosition`，
   **seek 之后弹幕自动跟着跳**（时间轴动画做不到这一点）
 - 支持滚动弹幕（mode 1-3/6）与顶部/底部固定弹幕（5/4）。轨道用**防追尾**算法分配：
@@ -255,6 +259,7 @@ WBI 签名，每页 25 条），点任意投稿直接进播放页。
 - 变更记录见 [`CHANGELOG.md`](CHANGELOG.md)（Keep a Changelog 格式，按 SemVer 分组）。
 - 路线图与决策不再单独维护文档，未完成项直接列在下方「[待办](#待办)」。
 - 最近一轮缺陷审查（63 条）见 [`docs/BUG_AUDIT_2026-12.md`](docs/BUG_AUDIT_2026-12.md)。
+  截至 0.7.6，P0（8 条）与 P1（26 条）已全部修复，P2/P3 的剩余项在该文档里逐条标注了状态。
 
 ## 构建与安装
 
@@ -297,7 +302,7 @@ Set-Content pkg.txt 'platforms;android-37.2'
 
 - 画中画、连播（自动下一P）
 - 预取单条体积上限、充电/电量约束
-- 搜索 / 收藏 / 稍后再看 / 动态 / UP 空间分页
+- 动态（关注时间线）
 - 手动下载、缓存导出导入、订阅式预取
 - 弹幕发送（`/x/v2/dm/post`，需 WBI + csrf，需单独评估）
 - ~~竖屏 Story 流~~（已放弃）

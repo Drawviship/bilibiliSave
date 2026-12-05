@@ -47,8 +47,8 @@ android {
         targetSdk = 36
         // 版本号规则见 docs/VERSIONING.md：versionCode = major * 10000 + minor * 100 + patch。
         // 修改 versionName 时必须同步修改 versionCode，并更新 CHANGELOG.md。
-        versionCode = 705
-        versionName = "0.7.5"
+        versionCode = 706
+        versionName = "0.7.6"
 
         // Debug builds are installed many times a day during development. Without a stamp the
         // 关于 page cannot tell yesterday's APK from the one just installed — the version number
@@ -109,7 +109,8 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
-    implementation(libs.androidx.navigation.compose)
+    // Navigation is NOT used: ui/App.kt keeps a hand-written back stack (sealed Screen).
+    // The dependency is left out on purpose so it does not ship an unused library.
 
     val composeBom = platform(libs.compose.bom)
     implementation(composeBom)
