@@ -5,6 +5,7 @@ import android.util.Log
 import app.bilibilisave.core.net.BiliJson
 import kotlinx.serialization.Serializable
 import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -92,6 +93,18 @@ object CachedMetaStore {
     const val CURRENT_SCHEMA = 1
 
     private const val FILE_NAME = "cached_meta.json"
+    private const val CORRUPT_NAME = "cached_meta.corrupt.json"
+    /**
+     * Marker file recording that the index was lost while the byte cache survived.
+     *
+     * The in-memory [indexIncomplete] flag alone is not enough: `quarantine()` installs a fresh
+     * empty index, so on the *next* launch the file is present, parses fine and holds zero rows —
+     * indistinguishable from "the user really has nothing cached". Without this marker the guard
+     * would protect the library for exactly one process and then delete it on the following start,
+     * which is the same bug one launch later. The marker is written when the index is quarantined
+     * and removed only by an explicit [allowOrphanSweep].
+     */
+    private const val LOST_MARKER = "cached_meta.lost"
     private const val LEGACY_PREFS = "bili_cache_meta"
     private const val LEGACY_KEY = "cached_meta_v1"
     private const val TAG = "CachedMetaStore"
@@ -121,6 +134,23 @@ object CachedMetaStore {
     var filePresent: Boolean = false
         private set
 
+    /**
+     * True when a previous index was lost and the one in memory is a fresh start.
+     *
+     * The bytes under [VodCache] are the only copy of the user's offline library, so an unreadable
+     * index must never be treated as "nothing is referenced". [init] moves the broken file aside,
+     * records that here, and starts a new index; [VodCache.reconcile] then skips the sweep of
+     * unreferenced keys for the rest of this process.
+     *
+     * The bytes are not lost work even though their rows are gone: cache keys are stable
+     * (`v_{bvid}_{cid}_{qn}`), so re-prefetching the same video reuses every byte already on disk
+     * and only fills the gaps. Reclaiming them by deleting instead would be the one irreversible
+     * option, which is exactly what this flag exists to prevent.
+     */
+    @Volatile
+    var indexIncomplete: Boolean = false
+        private set
+
     private val cache = ConcurrentHashMap<String, CachedMeta>()
 
     private val writer = Executors.newSingleThreadExecutor { runnable ->
@@ -137,6 +167,9 @@ object CachedMetaStore {
         val target = File(context.filesDir, FILE_NAME)
         file = target
         filePresent = target.exists()
+        // A previous process lost the index but kept the bytes. Honour that before looking at the
+        // (now empty, now valid-looking) index file.
+        indexIncomplete = File(context.filesDir, LOST_MARKER).exists()
 
         val raw = if (target.exists()) {
             runCatching { target.readText() }.getOrNull()
@@ -164,7 +197,11 @@ object CachedMetaStore {
         }
 
         // Rows written before `lastSeenAt` existed must not look infinitely stale.
-        Log.i(TAG, "index loaded: ${cache.size} entries (filePresent=$filePresent, loadFailed=$loadFailed)")
+        Log.i(
+            TAG,
+            "index loaded: ${cache.size} entries (filePresent=$filePresent, " +
+                "loadFailed=$loadFailed, indexIncomplete=$indexIncomplete)",
+        )
         var migrated = false
         cache.replaceAll { _, meta ->
             var row = meta
@@ -195,6 +232,8 @@ object CachedMetaStore {
         }.getOrNull()
         if (decoded == null) {
             loadFailed = true
+            // Same rule as a corrupt index file: the bytes on disk are still the user's cache.
+            indexIncomplete = true
             Log.w(TAG, "legacy metadata is corrupt; refusing to garbage-collect")
             return
         }
@@ -211,20 +250,61 @@ object CachedMetaStore {
      * The rename alone used to leave the cache without an index file. On the next launch
      * [init] then saw "no file" (not "corrupt file"), the in-memory map was empty, and
      * [VodCache.reconcile]'s missing-file guard refused to reclaim the orphaned bytes forever —
-     * they were unreachable but still counted against the quota. An empty index written here
-     * records the truth ("we know what is cached: nothing") so the next reconcile may clean up.
+     * they were unreachable but still counted against the quota.
+     *
+     * The fix is *not* to install an empty index and let the next reconcile clean up: that traded
+     * "unreachable bytes" for "deleted offline library". `filePresent = true` on an empty map made
+     * the missing-file guard pass, so the very next [VodCache.reconcile] treated every cached
+     * track as unreferenced and deleted all of it in one pass — the corrupt file was never read
+     * back, so the user's whole cache vanished at the next app start.
+     *
+     * Now the flag that gates the sweep is [indexIncomplete], which says "we lost the index, the
+     * bytes are still ours". A fresh empty index is still written (the old file is unreadable, so
+     * there is nothing to preserve), but the sweep stays off until the user explicitly asks for it
+     * ([allowOrphanSweep]) — and [LOST_MARKER] carries that state across process restarts, because
+     * the freshly installed empty index would otherwise look perfectly healthy next launch.
      */
     private fun quarantine(target: File): Boolean {
         val moved = runCatching {
-            val broken = File(target.parentFile, "cached_meta.corrupt.json")
+            val broken = File(target.parentFile, CORRUPT_NAME)
             target.renameTo(broken)
         }.getOrDefault(false)
+        indexIncomplete = true
+        markIndexLost(target)
         if (moved) {
-            filePresent = true
             persistNow()
-            Log.w(TAG, "corrupt index moved aside; installed an empty index")
+            Log.w(TAG, "corrupt index moved aside to $CORRUPT_NAME; keeping the byte cache intact")
+        } else {
+            // Could not even move it: the next write would overwrite the evidence, so treat the
+            // index as unknown and leave the bytes alone. Refusing to persist keeps whatever is
+            // on disk readable by hand.
+            Log.w(TAG, "corrupt index could not be moved aside; not overwriting it")
         }
         return moved
+    }
+
+    /** Records "the index was lost, the bytes survived" so the next process does not sweep them. */
+    private fun markIndexLost(target: File) {
+        runCatching {
+            File(target.parentFile, LOST_MARKER).writeText(System.currentTimeMillis().toString())
+        }.onFailure { Log.w(TAG, "could not write the lost-index marker", it) }
+    }
+
+    /**
+     * Allows the orphan sweep for the rest of this process and clears the persisted marker.
+     *
+     * Called only from an explicit user action (the cache screen's 清理 button): deleting bytes
+     * that no index row references is exactly what the guard exists to prevent, so the user has to
+     * be the one who says the bytes are expendable.
+     */
+    @Synchronized
+    fun allowOrphanSweep() {
+        if (!indexIncomplete) return
+        indexIncomplete = false
+        file?.parentFile?.let { dir ->
+            runCatching { File(dir, LOST_MARKER).delete() }
+        }
+        Log.w(TAG, "orphan sweep re-enabled by explicit request")
     }
 
     fun save(meta: CachedMeta) {
@@ -296,16 +376,33 @@ object CachedMetaStore {
         }
     }
 
-    /** Writes the current index, replacing the old file atomically. */
+    /**
+     * Writes the current index, replacing the old file atomically.
+     *
+     * `tmp` + rename is only atomic if the bytes are actually on the platter before the rename:
+     * without the `fd.sync()` below, a power cut right after `renameTo` can leave a target file
+     * with the new name and a *truncated* body. That is not hypothetical — it decodes as corrupt
+     * on the next launch, which is the path that used to wipe the cache.
+     *
+     * The old fallback (`target.writeText(raw)` when rename fails) is gone: it truncates the live
+     * index in place, so an interruption during that write destroys both the old and the new copy.
+     * A failed rename now leaves the previous index untouched, which is the correct outcome —
+     * losing the newest rows is recoverable, losing the file is not.
+     */
     private fun persistNow() {
         val target = file ?: return
         val raw = runCatching { BiliJson.encodeToString(cache.toMap()) }.getOrNull() ?: return
         val tmp = File(target.parentFile, "$FILE_NAME.tmp")
         runCatching {
-            tmp.writeText(raw)
+            FileOutputStream(tmp).use { out ->
+                out.write(raw.toByteArray(Charsets.UTF_8))
+                out.flush()
+                // Durability before visibility: the rename must not expose a body that the
+                // filesystem has not committed yet.
+                out.fd.sync()
+            }
             if (!tmp.renameTo(target)) {
-                // Some volumes refuse rename over an existing file; fall back to a copy.
-                target.writeText(raw)
+                Log.w(TAG, "index rename failed; keeping the previous index")
                 tmp.delete()
             }
         }.onFailure { Log.w(TAG, "failed to persist cached metadata", it) }

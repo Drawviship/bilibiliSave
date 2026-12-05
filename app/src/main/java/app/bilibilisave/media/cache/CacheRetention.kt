@@ -106,9 +106,42 @@ object CacheRetention {
      * @return number of videos removed
      */
     fun sweep(context: Context): Int {
-        if (!VodCache.isInitialized() || PlaybackGuard.isActive) return 0
+        val victims = plan(context)
+        if (victims.isEmpty()) return 0
+        val before = VodCache.sizeBytes()
+        for (meta in victims) VodCache.removeCached(meta)
+        Log.i(
+            TAG,
+            "sweep: removed=${victims.size} left=${CachedMetaStore.size()} " +
+                "size=${before / 1024 / 1024}MB->${VodCache.sizeBytes() / 1024 / 1024}MB",
+        )
+        return victims.size
+    }
+
+    /**
+     * True when [sweep] would release at least one entry right now.
+     *
+     * Exists so the scheduler can tell "the quota is full because everything in it is worth
+     * keeping" apart from "the quota is full but a cleanup would free room". Without that
+     * distinction a full cache deadlocks: [PrefetchScheduler] refuses to schedule, so the worker
+     * never runs, and the only sweep is the one at the top of the worker — which therefore never
+     * happens either. The visible symptom is the prefetcher going quiet forever with no message.
+     *
+     * Cheap enough to call on a feed page load: it walks the metadata rows, not the disk.
+     */
+    fun hasSweepable(context: Context): Boolean = plan(context).isNotEmpty()
+
+    /**
+     * Decides what [sweep] would remove, without removing anything.
+     *
+     * Split out from [sweep] so the decision can be inspected before it is acted on (see
+     * [hasSweepable]). The three rules below are ordered by how sure we are that the entry is
+     * worthless, and each one re-checks the running totals that the previous rules changed.
+     */
+    private fun plan(context: Context): List<CachedMeta> {
+        if (!VodCache.isInitialized() || PlaybackGuard.isActive) return emptyList()
         val entries = CachedMetaStore.all()
-        if (entries.isEmpty()) return 0
+        if (entries.isEmpty()) return emptyList()
 
         val now = System.currentTimeMillis()
         val quota = CacheSettings.get(context).quotaBytes
@@ -133,14 +166,15 @@ object CacheRetention {
             .sortedWith(compareBy({ it.second }, { it.first.lastSeenAt }))
 
         var count = entries.size
-        var removed = 0
+        var sizeBytes = VodCache.sizeBytes()
+        val victims = ArrayList<CachedMeta>()
         val gone = HashSet<String>()
 
-        fun drop(meta: CachedMeta) {
-            VodCache.removeCached(meta)
+        fun take(meta: CachedMeta) {
+            victims += meta
             gone += meta.bvid
             count--
-            removed++
+            sizeBytes -= VodCache.metaSizeBytes(meta)
         }
 
         // 1. Slid off the feed: useful to nobody, and it would otherwise sit there for weeks.
@@ -152,7 +186,7 @@ object CacheRetention {
             // not be reaped by the "slid off the feed" rule.
             if (meta.lastSeenAt <= 0L) continue
             if (now - meta.lastSeenAt < STALE_AFTER_MS) continue
-            drop(meta)
+            take(meta)
         }
 
         // 2. Entry cap: keeps the list browsable even when each video is tiny.
@@ -160,7 +194,7 @@ object CacheRetention {
             for ((meta, value) in candidates) {
                 if (count <= MAX_ENTRIES) break
                 if (value >= 3 || meta.bvid in gone || meta.bvid in curated) continue
-                drop(meta)
+                take(meta)
             }
         }
 
@@ -171,18 +205,15 @@ object CacheRetention {
         // run would first delete a few entries and then download them right back.
         val budget = PrefetchBudget.snapshot(context)
         val pressureBytes = maxOf(budget.targetBytes, (quota * PRESSURE_RATIO).toLong())
-        if (VodCache.sizeBytes() > pressureBytes) {
+        if (sizeBytes > pressureBytes) {
             val floor = (quota * TARGET_RATIO).toLong()
             for ((meta, value) in candidates) {
-                if (VodCache.sizeBytes() <= floor) break
+                if (sizeBytes <= floor) break
                 if (value >= 3 || meta.bvid in gone) continue
-                drop(meta)
+                take(meta)
             }
         }
 
-        if (removed > 0) {
-            Log.i(TAG, "sweep: removed=$removed left=$count size=${VodCache.sizeBytes() / 1024 / 1024}MB")
-        }
-        return removed
+        return victims
     }
 }

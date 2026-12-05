@@ -389,10 +389,26 @@ private const val PLAY_TAG = "PlaySource"
         // 2. Keys no surviving metadata row references — an interrupted download, or bytes written
         //    by a build that cached during playback.
         //
-        //    Guarded: when the index file is *missing* (not corrupt) the in-memory map is empty
-        //    while the byte cache may hold gigabytes. Treating that as "nothing is referenced"
-        //    would delete every offline video in one pass, so the keys are left alone; cache keys
-        //    are stable, so a later prefetch of the same video reuses the bytes.
+        //    Guarded twice, because deleting bytes is the only irreversible thing this method does:
+        //
+        //    a) the index file was *missing* — the in-memory map is empty while the byte cache may
+        //       hold gigabytes. Treating that as "nothing is referenced" would delete every offline
+        //       video in one pass, so the keys are left alone; cache keys are stable, so a later
+        //       prefetch of the same video reuses the bytes.
+        //
+        //    b) the index was *unreadable* and has been moved aside. This is the case the old guard
+        //       missed: `quarantine()` used to set `filePresent = true` with an empty map, which
+        //       passed check (a) and let the sweep delete the entire library. [indexIncomplete]
+        //       now records "the index is gone but the bytes are still ours", so the sweep stays
+        //       off instead of emptying the disk.
+        if (CachedMetaStore.indexIncomplete) {
+            Log.w(
+                TAG,
+                "reconcile: index was lost, keeping ${cache.cacheSpace / 1024 / 1024}MB " +
+                    "(re-prefetch reuses these bytes)",
+            )
+            return Maintenance(removedEntries, 0, 0)
+        }
         if (!CachedMetaStore.filePresent && CachedMetaStore.size() == 0) {
             Log.w(TAG, "reconcile: index file missing, keeping ${cache.cacheSpace / 1024 / 1024}MB")
             return Maintenance(removedEntries, 0, 0)
@@ -427,9 +443,16 @@ private const val PLAY_TAG = "PlaySource"
     /**
      * Drops data that no longer belongs to a cache entry.
      *
+     * Unlike [reconcile], this is an explicit user action from the cache screen ("清理"), so it is
+     * also the escape hatch for a lost index: after the index was quarantined, the orphan sweep
+     * stays off for the whole process to protect bytes that are still the user's offline library.
+     * Pressing the button means "I accept that unreferenced bytes go", which is the only way to get
+     * that space back short of clearing everything.
+     *
      * @return (entries removed, bytes freed by key deletion)
      */
     fun purgeOrphans(): Pair<Int, Long> {
+        CachedMetaStore.allowOrphanSweep()
         val result = reconcile()
         return (result.removedEntries + result.removedKeys) to result.freedBytes
     }

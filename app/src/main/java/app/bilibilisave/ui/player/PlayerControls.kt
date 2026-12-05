@@ -53,6 +53,11 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -351,8 +356,17 @@ private fun ControlIcon(
  * coloured emoji square while play renders as a monochrome triangle, so the two buttons never
  * looked like a pair. Drawing both from the same 20dp box with the same fill and corner radius
  * makes them visually identical.
+ *
+ * The trade-off is that a `Canvas` exposes no text to accessibility services, so each button
+ * carries an explicit `contentDescription` below. Without it TalkBack announced the three most
+ * important controls in the player as unlabelled buttons.
  */
-private enum class PlayerGlyph { PLAY, PAUSE, FULLSCREEN, EXIT_FULLSCREEN }
+private enum class PlayerGlyph(val label: String) {
+    PLAY("播放"),
+    PAUSE("暂停"),
+    FULLSCREEN("全屏"),
+    EXIT_FULLSCREEN("退出全屏"),
+}
 
 @Composable
 private fun GlyphButton(
@@ -364,11 +378,18 @@ private fun GlyphButton(
         modifier = Modifier
             .size(34.dp)
             .clip(CircleShape)
-            .clickable(onClick = onClick),
+            .clickable(onClick = onClick)
+            .semantics { contentDescription = glyph.label; role = Role.Button },
         contentAlignment = Alignment.Center,
     ) {
         val tint = if (highlighted) ACCENT else Color.White
-        Canvas(modifier = Modifier.size(20.dp)) {
+        Canvas(
+            modifier = Modifier
+                .size(20.dp)
+                // Decorative: the label above already describes the button, so the glyph must not
+                // be announced a second time.
+                .clearAndSetSemantics { },
+        ) {
             drawPlayerGlyph(glyph, tint)
         }
     }

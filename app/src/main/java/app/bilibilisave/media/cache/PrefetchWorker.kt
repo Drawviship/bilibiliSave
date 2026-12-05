@@ -79,8 +79,20 @@ class PrefetchWorker(
             if (!budget.hasRoom) {
                 Log.i(
                     TAG,
-                    "stop: no room left (${PrefetchBudget.describe(applicationContext)})",
+                    "no room left (${PrefetchBudget.describe(applicationContext)})",
                 )
+                // One more sweep, then give up. The entry that just finished downloading can be
+                // the one that crosses the pressure line, and that same run has already done its
+                // only sweep at the top — without this, "full" would be reported even though a
+                // video that slid off the feed a moment ago is right there to release. If nothing
+                // is sweepable, stop: `PrefetchScheduler` will not schedule again either, and
+                // looping here would only burn the run's wall clock.
+                val freed = runCatching { CacheRetention.sweep(applicationContext) }
+                    .getOrDefault(0)
+                if (freed > 0 && PrefetchBudget.snapshot(applicationContext).hasRoom) {
+                    Log.i(TAG, "swept $freed stale entries; continuing")
+                    continue
+                }
                 break
             }
 
@@ -107,7 +119,7 @@ class PrefetchWorker(
             }
 
             val job = PrefetchQueue.next(applicationContext) ?: break
-            val ok = PrefetchEngine.prefetchOne(
+            val outcome = PrefetchEngine.prefetchOne(
                 job,
                 ServiceLocator.api,
                 ServiceLocator.mediaClient,
@@ -117,11 +129,44 @@ class PrefetchWorker(
                 // of one video consume the whole run.
                 deadlineMillis = startedAt + MAX_RUN_MILLIS - BACKFILL_RESERVE_MILLIS,
             )
-            if (!ok) {
-                // Re-queue instead of dropping: `next()` already removed the job, and a transient
-                // throttle would otherwise make the "等待下载" row vanish without a cached video.
-                val requeued = PrefetchQueue.requeue(applicationContext, job, "download failed")
-                Log.i(TAG, "download failed bvid=${job.bvid} attempt=${job.attempts + 1} requeued=$requeued")
+            when (outcome) {
+                PrefetchEngine.Outcome.DONE -> Unit
+                PrefetchEngine.Outcome.YIELDED -> {
+                    // Playback started (or the run was cut short on purpose). Put the job back
+                    // **without** consuming an attempt: it did not fail, and two of these used to
+                    // exhaust `MAX_ATTEMPTS` and drop the video from the queue permanently.
+                    val requeued = PrefetchQueue.requeue(
+                        applicationContext,
+                        job,
+                        "deferred for playback",
+                        consumeAttempt = false,
+                    )
+                    Log.i(TAG, "deferred bvid=${job.bvid} requeued=$requeued")
+                    // Everything after this point competes with the player for the same bandwidth
+                    // and the same SimpleCache, so stop the run instead of starting the next video.
+                    break
+                }
+                PrefetchEngine.Outcome.FAILED -> {
+                    // Re-queue instead of dropping: `next()` already removed the job, and a
+                    // transient throttle would otherwise make the "等待下载" row vanish without a
+                    // cached video.
+                    val requeued = PrefetchQueue.requeue(applicationContext, job, "download failed")
+                    Log.i(TAG, "download failed bvid=${job.bvid} attempt=${job.attempts + 1} requeued=$requeued")
+                }
+                PrefetchEngine.Outcome.THROTTLED -> {
+                    // The video itself is fine (its bytes and row are written); the *round* is
+                    // over. Requeueing it as a failure would be wrong, and continuing would fire
+                    // the same rejected request at every remaining video.
+                    PrefetchQueue.requeue(
+                        applicationContext,
+                        job,
+                        "risk control",
+                        consumeAttempt = false,
+                    )
+                    Log.w(TAG, "risk control hit, ending this round after $processed items")
+                    processed++
+                    break
+                }
             }
             processed++
             setProgress(
@@ -130,7 +175,7 @@ class PrefetchWorker(
                     KEY_PENDING to PrefetchQueue.pendingCount(applicationContext),
                 ),
             )
-            Log.i(TAG, "worker processed=$processed bvid=${job.bvid} ok=$ok")
+            Log.i(TAG, "worker processed=$processed bvid=${job.bvid} outcome=$outcome")
         }
 
         // Backfill runs *after* the visible work, and only with whatever wall clock is left.

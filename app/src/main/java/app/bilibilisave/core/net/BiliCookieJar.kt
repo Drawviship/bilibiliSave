@@ -48,6 +48,9 @@ class BiliCookieJar(
      */
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
         if (cookies.isEmpty()) return
+        // Only our own API hosts may set session cookies. A CDN response carrying `Set-Cookie`
+        // would otherwise be able to overwrite `SESSDATA`, and the jar has no other filter.
+        if (!isBilibiliHost(url.host)) return
         val now = System.currentTimeMillis()
         var changed = false
         cookies.forEach { cookie ->
@@ -74,12 +77,25 @@ class BiliCookieJar(
                 .value(value)
                 .domain(host)
                 .path("/")
+                // Every request in this app is HTTPS (`usesCleartextTraffic=false`), so the
+                // attribute costs nothing and stops the session from ever riding a cleartext
+                // redirect if one is introduced later.
+                .secure()
                 .build()
         }
     }
 
+    /**
+     * Hosts that may receive the session cookies.
+     *
+     * `.hdslb.com` used to be on this list. It is Bilibili's image/video CDN, and it needs no
+     * cookie at all — only the `Referer` header, which [BiliHttp] adds globally. Because
+     * `loadForRequest` returns the *whole* jar and Coil shares the same `OkHttpClient`, every
+     * cover and avatar request shipped `SESSDATA` / `bili_jct` to a third-party-served image host
+     * for no functional benefit. The CDN serves the same bytes without them.
+     */
     private fun isBilibiliHost(host: String): Boolean =
-        host == "bilibili.com" || host.endsWith(".bilibili.com") || host.endsWith(".hdslb.com")
+        host == "bilibili.com" || host.endsWith(".bilibili.com")
 
     private fun isInternal(name: String): Boolean = name in INTERNAL_KEYS
 

@@ -22,8 +22,11 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.graphicsLayer
@@ -31,6 +34,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import app.bilibilisave.core.model.FeedItem
 import app.bilibilisave.core.model.Owner
+import app.bilibilisave.core.net.BiliJson
 import app.bilibilisave.media.cache.CachedMeta
 import app.bilibilisave.ui.cache.CacheManagerScreen
 import app.bilibilisave.ui.collection.FavoritesScreen
@@ -92,11 +96,75 @@ private sealed interface Screen {
  */
 private data class Route(val screen: Screen?, val depth: Int)
 
+/**
+ * Persists the back stack across process death.
+ *
+ * `remember { mutableStateListOf<Screen>() }` survived recomposition and rotation (the Activity
+ * declares `configChanges`, so rotation does not even recreate it), but not a process kill — which
+ * Android does routinely to a backgrounded app. Coming back from that landed the user on the 推荐
+ * tab with the player gone, and the video they were watching was only recoverable from history.
+ *
+ * [Screen.Player] holds a `FeedItem`, which is `@Serializable`, so the whole stack goes through
+ * JSON: one `List<String>` of tagged records. Anything that fails to encode is dropped rather than
+ * crashing the restore — losing a stack entry is a nuisance, refusing to start is not.
+ */
+private val BackStackSaver: Saver<SnapshotStateList<Screen>, ArrayList<String>> =
+    Saver(
+        save = { stack ->
+            ArrayList(
+                stack.mapNotNull { screen ->
+                    runCatching {
+                        when (screen) {
+                            is Screen.Player -> "player\n" + BiliJson.encodeToString(screen.video)
+                            is Screen.Space -> "space\n${screen.mid}\n${screen.name}\n" +
+                                (screen.face ?: "")
+                            Screen.Login -> "login"
+                            Screen.Downloads -> "downloads"
+                            Screen.Search -> "search"
+                            Screen.Favorites -> "favorites"
+                            Screen.ToView -> "toView"
+                            Screen.Followings -> "followings"
+                        }
+                    }.getOrNull()
+                },
+            )
+        },
+        restore = { saved ->
+            mutableStateListOf<Screen>().apply {
+                saved.forEach { record ->
+                    runCatching {
+                        val parts = record.split('\n')
+                        when (parts[0]) {
+                            "player" -> add(
+                                Screen.Player(BiliJson.decodeFromString<FeedItem>(parts[1])),
+                            )
+                            "space" -> add(
+                                Screen.Space(
+                                    mid = parts[1].toLong(),
+                                    name = parts[2],
+                                    face = parts[3].takeIf { it.isNotEmpty() },
+                                ),
+                            )
+                            "login" -> add(Screen.Login)
+                            "downloads" -> add(Screen.Downloads)
+                            "search" -> add(Screen.Search)
+                            "favorites" -> add(Screen.Favorites)
+                            "toView" -> add(Screen.ToView)
+                            "followings" -> add(Screen.Followings)
+                        }
+                    }
+                }
+            }
+        },
+    )
+
 @Composable
 fun BiliSaveAppRoot() {
-    var tab by remember { mutableIntStateOf(0) }
+    // Saveable: the tab and the back stack have to survive process death, not just rotation. See
+    // [BackStackSaver] for why the stack needs a custom Saver instead of a plain `remember`.
+    var tab by rememberSaveable { mutableIntStateOf(0) }
     var feedRefreshKey by remember { mutableIntStateOf(0) }
-    val backStack = remember { mutableStateListOf<Screen>() }
+    val backStack = rememberSaveable(saver = BackStackSaver) { mutableStateListOf<Screen>() }
     // The tabs leave composition whenever a screen is pushed on top of them. Their `rememberSaveable`
     // state (the feed grid's scroll position, the cache page filters) has to survive that, otherwise
     // closing the player drops the user back at the top of the feed.

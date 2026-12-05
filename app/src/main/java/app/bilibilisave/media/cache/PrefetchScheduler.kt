@@ -34,6 +34,13 @@ object PrefetchScheduler {
      * queue that was already waiting — user-cancelled retries, a raised quota, a smaller video —
      * stayed in "等待下载" forever even though a few hundred MB were still free.
      *
+     * A full cache does **not** end the story any more. The only sweep of stale entries used to
+     * live at the top of [PrefetchWorker], and this method refused to schedule the worker once
+     * there was no room — so a cache that filled up with videos which had since slid off the feed
+     * could never clean itself: no run means no sweep, no sweep means no room, forever. The
+     * prefetcher simply went quiet with nothing in the UI to explain it. Now a full quota with
+     * something worth releasing still schedules the worker, which sweeps first and then downloads.
+     *
      * @param force replace a work request that is currently waiting out a backoff. WorkManager
      *   keeps the delay of the *existing* request, so after one run has been retried a few times
      *   the unique work parks for minutes (`Minimum latency: +13m` in `dumpsys jobscheduler`) and
@@ -51,8 +58,18 @@ object PrefetchScheduler {
         if (!anySourceEnabled) return
         val budget = PrefetchBudget.snapshot(context)
         if (!budget.hasRoom) {
-            if (force) Log.i(TAG, "skip: no room (${PrefetchBudget.describe(context)})")
-            return
+            // No room to download — but if a sweep would free some, run the worker anyway so it
+            // can do exactly that. `hasSweepable` walks metadata, not the disk, so this stays
+            // cheap enough for a feed page load.
+            val reclaimable = runCatching { CacheRetention.hasSweepable(context) }
+                .getOrDefault(false)
+            if (!reclaimable) {
+                if (force) {
+                    Log.i(TAG, "skip: full and nothing to release (${PrefetchBudget.describe(context)})")
+                }
+                return
+            }
+            Log.i(TAG, "full but sweepable, scheduling a cleanup run (${PrefetchBudget.describe(context)})")
         }
         enqueue(context, settings.wifiOnly, force)
     }

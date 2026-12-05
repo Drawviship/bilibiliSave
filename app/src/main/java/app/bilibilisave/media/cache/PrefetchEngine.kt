@@ -23,6 +23,42 @@ object PrefetchEngine {
     private const val TAG = "PrefetchEngine"
 
     /**
+     * Outcome of one prefetch attempt.
+     *
+     * This used to be a plain `Boolean`, which conflated three very different things. The worker
+     * requeued on `false` and bumped `attempts`, so "the user opened the player and we politely
+     * stepped aside" was recorded as a failure — two of those and `MAX_ATTEMPTS` dropped the video
+     * from the queue entirely. A user who opens the player twice while browsing therefore silently
+     * lost those queued videos forever, with only "download failed" in the log.
+     *
+     * [YIELDED] must not consume a retry: the download did not fail, it was deferred, and the
+     * bytes already written are still valid for the next attempt.
+     */
+    enum class Outcome {
+        /** Both tracks are on disk and the metadata row is written. */
+        DONE,
+
+        /**
+         * Interrupted on purpose — playback started, or the worker was stopped. The job goes back
+         * to the queue **without** burning an attempt.
+         */
+        YIELDED,
+
+        /** A real failure (network, risk control, a truncated track). Consumes an attempt. */
+        FAILED,
+
+        /**
+         * Bilibili answered `-352` / `-412`: the rest of this round will be rejected too.
+         *
+         * The video itself may already be cached (risk control often arrives during the optional
+         * sidecar work), so this is not a failure of *this* job — it is a statement about the
+         * round. The worker stops instead of firing `playurl` at every remaining video, which is
+         * exactly the retry storm `AGENTS.md` forbids.
+         */
+        THROTTLED,
+    }
+
+    /**
      * Downloads one video and records its metadata.
      *
      * [threads] is the total number of connections the two tracks may open together: the video
@@ -44,8 +80,8 @@ object PrefetchEngine {
          * so the queue drained one video per run.
          */
         deadlineMillis: Long = Long.MAX_VALUE,
-    ): Boolean {
-        if (!VodCache.isInitialized()) return false
+    ): Outcome {
+        if (!VodCache.isInitialized()) return Outcome.FAILED
         val existing = CachedMetaStore.get(job.bvid)
         if (existing != null) {
             // Metadata alone is not proof of a cache hit: the LRU evicts bytes but not our rows.
@@ -53,7 +89,7 @@ object PrefetchEngine {
             // the cache page keeps a ghost entry nobody can play.
             if (VodCache.isFullyCached(existing)) {
                 Log.i(TAG, "already cached ${job.bvid}")
-                return true
+                return Outcome.DONE
             }
             Log.i(TAG, "metadata without bytes, re-downloading ${job.bvid}")
             CachedMetaStore.remove(job.bvid)
@@ -73,14 +109,14 @@ object PrefetchEngine {
                     .getOrDefault(0L)
                 if (cid <= 0) {
                     Log.w(TAG, "cannot resolve cid for ${job.bvid}")
-                    return false
+                    return Outcome.FAILED
                 }
             }
             val info = api.playUrl(job.bvid, cid)
             val video = VodCache.pickVideo(info)
             if (video == null) {
                 Log.w(TAG, "no video track for ${job.bvid}")
-                return false
+                return Outcome.FAILED
             }
             val videoKey = VodCache.videoKey(job.bvid, cid, video.id)
             VodCache.protectKey(videoKey)
@@ -181,7 +217,7 @@ object PrefetchEngine {
             // the caller's deadline; whatever is skipped is picked up by `backfillDanmaku` /
             // `backfillComments` on a later run, which is also where the request budget lives.
             if (System.currentTimeMillis() < deadlineMillis) {
-                prefetchDanmaku(
+                val ok = prefetchDanmaku(
                     api = api,
                     cid = cid,
                     durationSeconds = job.duration.takeIf { it > 0 } ?: info.timelength / 1000,
@@ -192,31 +228,52 @@ object PrefetchEngine {
                     maxNewSegments = MAX_INITIAL_DANMAKU_SEGMENTS,
                     deadlineMillis = deadlineMillis,
                 )
+                // Throttled or offline: the comments below would hit the same wall, and the video
+                // is already cached — the missing sidecars are picked up by a later run.
+                if (!ok) {
+                    Log.i(TAG, "danmaku stopped early for ${job.bvid}; skipping comments too")
+                    return Outcome.THROTTLED
+                }
             } else {
                 Log.i(TAG, "deadline hit before danmaku ${job.bvid}")
             }
             if (System.currentTimeMillis() < deadlineMillis) {
-                prefetchDetailAndComments(api, job.bvid, deadlineMillis)
+                val ok = prefetchDetailAndComments(api, job.bvid, deadlineMillis)
+                if (!ok) {
+                    // Risk control: the bytes and metadata are already written, so this video is
+                    // cached — but the round has to stop here rather than hammer the next video.
+                    Log.i(TAG, "comments stopped early for ${job.bvid} (throttled or offline)")
+                    return Outcome.THROTTLED
+                }
             } else {
                 Log.i(TAG, "deadline hit before comments ${job.bvid}")
             }
 
             Log.i(TAG, "prefetched ${job.bvid}/$cid (${video.height}p, ${video.codecs})")
-            return true
+            return Outcome.DONE
         } catch (e: TrackDownloader.YieldToPlayback) {
+            // Not a failure: the user started watching. The job returns to the queue untouched.
             Log.i(TAG, "paused for playback ${job.bvid}")
-            return false
+            return Outcome.YIELDED
         } catch (e: TrackDownloader.IncompleteTrack) {
             // Bytes stay on disk: the next attempt resumes and only refetches the gap. What must
             // not happen is a metadata row, which would advertise an unplayable "cached" video.
             Log.w(TAG, "incomplete download ${job.bvid}: ${e.message}")
-            return false
+            return Outcome.FAILED
         } catch (e: BiliApiException) {
             Log.w(TAG, "api error ${e.code} for ${job.bvid}: ${e.rawMessage}")
-            return false
+            return Outcome.FAILED
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // The worker was stopped (constraints lost, job cancelled, process going away). Like
+            // playback yielding, this is not evidence that the video is undownloadable — but
+            // unlike it, the coroutine must keep unwinding, so rethrow after noting the state.
+            // Swallowing it here (the old `catch (e: Exception)`) turned a cancellation into a
+            // failed attempt and could leave the caller's structured concurrency inconsistent.
+            Log.i(TAG, "cancelled ${job.bvid}")
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "failed ${job.bvid}: ${e.message}")
-            return false
+            return Outcome.FAILED
         } finally {
             DownloadMeter.end()
             VodCache.releaseKeys(protectedKeys)
@@ -320,8 +377,14 @@ object PrefetchEngine {
      * KB) and a "cached" video that goes silent in its second half is worse than one with no
      * comments at all. Capped at [MAX_SEGMENTS] (2h) so a 10h livestream replay cannot turn
      * into hundreds of requests.
-     * Failures are swallowed on purpose: a video whose comments could not be fetched is still a
-     * perfectly good cached video, and the prefetch job must not fail because of it.
+     *
+     * A failed segment does not fail the prefetch — a video whose danmaku could not be fetched is
+     * still a perfectly good cached video. But risk control is **not** a per-segment failure: the
+     * old code was `runCatching { … }.getOrNull() ?: continue`, which treated `-352` exactly like
+     * a flaky segment and went on to request the remaining nineteen, each 250ms apart. That is the
+     * "retry storm" `AGENTS.md` forbids, and it makes the next run start from a worse position.
+     * The loop now stops on the first risk-control reply (and on a network failure, which will
+     * not heal within this run either) and returns so the caller can end its round.
      */
     private suspend fun prefetchDanmaku(
         api: BiliApi,
@@ -329,8 +392,8 @@ object PrefetchEngine {
         durationSeconds: Long,
         maxNewSegments: Int = Int.MAX_VALUE,
         deadlineMillis: Long = Long.MAX_VALUE,
-    ) {
-        if (cid <= 0) return
+    ): Boolean {
+        if (cid <= 0) return true
         val segments = expectedSegments(durationSeconds)
         var fetched = 0
         for (index in 1..segments) {
@@ -338,11 +401,27 @@ object PrefetchEngine {
             if (System.currentTimeMillis() >= deadlineMillis) break
             if (DanmakuStore.has(cid, index)) continue
             if (fetched > 0) delay(DANMAKU_REQUEST_GAP_MS)
-            val bytes = runCatching { api.danmakuSegment(cid, 0, index) }.getOrNull() ?: continue
+            val bytes = try {
+                api.danmakuSegment(cid, 0, index)
+            } catch (e: BiliApiException) {
+                Log.w(TAG, "danmaku segment rejected cid=$cid index=$index code=${e.code}")
+                // Risk control applies to the whole round, not to one segment.
+                if (e.isRiskControlled) return false
+                continue
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: java.io.IOException) {
+                Log.w(TAG, "danmaku segment network failure cid=$cid index=$index: ${e.message}")
+                return false
+            } catch (e: Exception) {
+                Log.w(TAG, "danmaku segment failed cid=$cid index=$index: ${e.message}")
+                continue
+            }
             DanmakuStore.write(cid, index, bytes)
             fetched++
         }
         if (fetched > 0) Log.i(TAG, "danmaku $cid: $fetched/$segments segments cached")
+        return true
     }
 
     /**
@@ -365,13 +444,19 @@ object PrefetchEngine {
             if (meta.cid <= 0) continue
             if (danmakuComplete(meta.cid, meta.duration)) continue
             // A backfill run may top up a long video, but not 20 segments per video at once.
-            prefetchDanmaku(
+            val ok = prefetchDanmaku(
                 api = api,
                 cid = meta.cid,
                 durationSeconds = meta.duration,
                 maxNewSegments = MAX_DANMAKU_BACKFILL_SEGMENTS,
                 deadlineMillis = deadlineMillis,
             )
+            // Risk control or a dead network ends the whole pass, not just this video: continuing
+            // would fire the same rejected request at every remaining entry in the library.
+            if (!ok) {
+                Log.i(TAG, "danmaku backfill stopped early after $done")
+                break
+            }
             done++
         }
         return done
@@ -400,12 +485,31 @@ object PrefetchEngine {
      * Comments are addressed by `aid`, which a `BV…` key does not carry, so this goes through the
      * view endpoint once and reuses the result for the 简介 pane as well.
      */
+    /**
+     * Caches the description, the uploader avatar and the first comment page.
+     *
+     * @return false when the run should stop making requests (risk control or a dead network).
+     *   Sidecars are optional — the bytes are already cached by this point — but `-352` is a
+     *   statement about the whole round, so the caller must not carry on with the next video.
+     *   The old code swallowed every failure here with `runCatching{}.getOrNull()`, which turned
+     *   a throttled round into "one request per remaining video, all rejected".
+     */
     private suspend fun prefetchDetailAndComments(
         api: BiliApi,
         videoKey: String,
         deadlineMillis: Long = Long.MAX_VALUE,
-    ) {
-        val detail = runCatching { api.videoDetail(videoKey) }.getOrNull() ?: return
+    ): Boolean {
+        val detail = try {
+            api.videoDetail(videoKey)
+        } catch (e: BiliApiException) {
+            Log.w(TAG, "detail rejected for $videoKey code=${e.code}")
+            return !e.isRiskControlled
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "detail failed for $videoKey: ${e.message}")
+            return true
+        }
         CommentStore.writeDetail(videoKey, detail)
 
         // The uploader's face is part of the video's identity: keep it for offline playback.
@@ -414,16 +518,26 @@ object PrefetchEngine {
             val face = owner.face?.takeIf { it.isNotBlank() }
             if (face != null) {
                 val url = if (face.startsWith("//")) "https:$face" else face
-                api.downloadImage(url)?.let { AvatarStore.write(owner.mid, it) }
+                runCatching { api.downloadImage(url)?.let { AvatarStore.write(owner.mid, it) } }
             }
         }
 
-        val oid = detail.aid.takeIf { it > 0 } ?: return
+        val oid = detail.aid.takeIf { it > 0 } ?: return true
         // Remember the aid with the cache entry: offline, a BV-keyed video has no other way to
         // recover it and the comment tab would be unusable.
         CachedMetaStore.updateAid(videoKey, oid)
-        if (System.currentTimeMillis() >= deadlineMillis) return
-        val feed = runCatching { api.comments(oid, page = 1) }.getOrNull() ?: return
+        if (System.currentTimeMillis() >= deadlineMillis) return true
+        val feed = try {
+            api.comments(oid, page = 1)
+        } catch (e: BiliApiException) {
+            Log.w(TAG, "comment page rejected for $videoKey code=${e.code}")
+            return !e.isRiskControlled
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "comment page failed for $videoKey: ${e.message}")
+            return true
+        }
         CommentStore.writePage(videoKey, 1, feed.total, feed.comments)
 
         // Every reply page of each thread, not just the first: "共 N 条回复" must open to N
@@ -440,7 +554,7 @@ object PrefetchEngine {
         ThreadHintStore.add(videoKey, oid, feed.comments)
         if (System.currentTimeMillis() >= deadlineMillis) {
             Log.i(TAG, "deadline hit after page1 $videoKey; thread pages deferred to backfill")
-            return
+            return true
         }
         val budget = intArrayOf(MAX_INITIAL_REPLY_REQUESTS)
         val spent = cacheThreads(
@@ -456,6 +570,9 @@ object PrefetchEngine {
             TAG,
             "comments $videoKey: page1=${feed.comments.size}/${feed.total} replyPages=$spent",
         )
+        // `cacheThreads` returns null once it has decided the round is over (throttled or
+        // offline); the hint list keeps the unfinished threads for a later run either way.
+        return spent != null
     }
 
     /**
@@ -471,7 +588,9 @@ object PrefetchEngine {
      * Threads are ordered by reply count, hottest first: a 100-reply thread is the one the user
      * will open, while a 1-reply thread is already complete after one request anyway.
      *
-     * @return requests spent.
+     * @return requests spent, or `null` when the round must stop (risk control / offline). The
+     *   null is what lets [prefetchDetailAndComments] report "throttled" upward instead of
+     *   pretending a truncated cache is a finished one.
      */
     private suspend fun cacheThreads(
         api: BiliApi,
@@ -480,7 +599,7 @@ object PrefetchEngine {
         roots: List<Comment>,
         budget: IntArray,
         maxPagesPerThread: Int,
-    ): Int {
+    ): Int? {
         val threads = roots
             .filter { it.rpid > 0 && it.count > 0 }
             .sortedByDescending { it.count }
@@ -504,7 +623,7 @@ object PrefetchEngine {
                         fetchedThisRound = true
                     }
                     ThreadFetch.SKIPPED -> Unit
-                    ThreadFetch.STOP -> return spent
+                    ThreadFetch.STOP -> return null
                 }
             }
             if (!fetchedThisRound) break

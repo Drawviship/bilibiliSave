@@ -234,27 +234,38 @@ object PrefetchQueue {
     }
 
     /**
-     * Puts a failed job back at the end of the queue.
+     * Puts a job back at the end of the queue.
      *
      * `next()` removes a job as soon as it is handed out, so without this a throttled or flaky
      * download would vanish from the queue and the cache screen's "等待下载" row would simply
      * disappear without ever being cached. Bounded by [MAX_ATTEMPTS] so one dead video cannot
      * loop forever.
      *
+     * @param consumeAttempt whether this counts against [MAX_ATTEMPTS]. Pass `false` for an
+     *   interruption that is not a failure — the user started playing, or the run was stopped.
+     *   Charging those an attempt dropped perfectly good queued videos: opening the player twice
+     *   while browsing exhausted the budget and the video disappeared from the queue for good,
+     *   with only "download failed" in the log to explain it.
      * @return true when the job was re-queued, false when it was given up on.
      */
     @Synchronized
-    fun requeue(context: Context, job: PrefetchJob, reason: String): Boolean {
+    fun requeue(
+        context: Context,
+        job: PrefetchJob,
+        reason: String,
+        consumeAttempt: Boolean = true,
+    ): Boolean {
         init(context)
         failed[job.bvid] = reason
-        if (job.attempts >= MAX_ATTEMPTS) {
+        if (consumeAttempt && job.attempts >= MAX_ATTEMPTS) {
             pending.remove(job.bvid)
             persist(context)
             return false
         }
         pending[job.bvid] = job.copy(
-            attempts = job.attempts + 1,
-            priority = job.priority + PRIORITY_PENALTY,
+            attempts = if (consumeAttempt) job.attempts + 1 else job.attempts,
+            // A deferral is not a demotion: the job is still as interesting as it was.
+            priority = if (consumeAttempt) job.priority + PRIORITY_PENALTY else job.priority,
         )
         persist(context)
         return true

@@ -72,6 +72,14 @@ ui/           feed / player / cache / download / history / login / space / setti
 7. **自洽性靠对账**：`VodCache.reconcile()` 删不完整（缺任一轨道）的 meta（连带弹幕/评论
    sidecar）与无引用 key，启动/Worker/缓存页定时跑；索引 `loadFailed` 时直接跳过，避免把整个
    缓存清空。
+   **索引丢失绝不能等于"什么都没缓存"**（0.7.9 修，此前会删光整个离线库）：`quarantine()` 把坏
+   索引改名后会写一个空索引，而空索引下一次启动看起来完全正常。所以判断依据是
+   `CachedMetaStore.indexIncomplete`——它由**持久化标记** `files/cached_meta.lost` 承载，跨进程
+   有效；`reconcile()` 见到它就跳过无引用 key 的清理。只有缓存页「清理」按钮
+   （`purgeOrphans()` → `allowOrphanSweep()`）能放行。删字节是唯一不可逆的操作，留孤儿字节是可
+   逆的：缓存 key 稳定，重新预取会复用已有字节。
+   索引写入必须 `tmp` + `fd.sync()` + rename，**rename 失败就保留旧索引**——不要退回
+   `target.writeText(raw)`，那会同时毁掉新旧两份。
 8. **索引是 JSON 原子写**：`files/cached_meta.json`（tmp + rename），旧的 SharedPreferences
    key 首次启动迁移后删除；写坏了改名 `cached_meta.corrupt.json` 隔离。
 9. **评论缓存有独立配额**（`commentCacheMb`），和视频配额分开——两者价值密度差两个数量级。
@@ -94,7 +102,8 @@ ui/           feed / player / cache / download / history / login / space / setti
 12. **下载是多线程分段 + 双轨并行**：`media/cache/TrackDownloader` 先 `probe`（`Range: bytes=0-0`
     看是否 206 与 `Content-Range` 总长），支持 Range 时把视频轨按 4MB 切成互不重叠的段，
     每段一个 `CacheDataSource` + `DataSpec(position, length)` 并发读（`Semaphore` 限流，
-    全局共享），音频轨同时用单流下载。**不要手写 `SimpleCache.startFile/commitFile`**：
+    **每次 `download()` 调用内新建**，不是全局共享的），音频轨同时用单流下载。**不要手写
+    `SimpleCache.startFile/commitFile`**：
     `CacheDataSource`/`CacheDataSink` 已经把每段写成独立 span、补洞、commit 和释放 hole 都做完了。
     服务器无视 Range 返回 200 时必须降级单线程（`probe.supportsRange == false`），否则 200 的
     响应体会从段偏移写进缓存，整轨永久损坏。已缓存段用 `cache.getCachedBytes(key, start, len)`
@@ -103,7 +112,9 @@ ui/           feed / player / cache / download / history / login / space / setti
     `DownloadMeter`（2.5 秒滑窗，静默 2.5 秒归零）；评论/弹幕阶段速度显示 0 但"正在缓存"仍在。
     `DownloadMeter.setTotal/setDone/progress` 提供本次下载进度（下载页进度条）。
     播放让路由 `TrackDownloader.YieldToPlayback` 承担：每 512KB 检查 `PlaybackGuard.isActive`，
-    `PrefetchEngine` 捕获后返回 false（任务重新入队，已写完的段保留）。
+    `PrefetchEngine` 捕获后返回 `Outcome.YIELDED`（任务重新入队、**不消耗尝试次数**、不降优先级，
+    已写完的段保留）。**不要退回成 `Boolean`**：让路和真失败共用一个返回值时，`MAX_ATTEMPTS = 2`
+    意味着边看边缓存时打开播放器两次，排队的视频就永久消失。
 13. **收藏夹 / 稍后再看是第二类预取源（可开关，默认关）**：`CacheSettings.prefetchFavorites` /
     `prefetchToView` 打开后，`CollectionPrefetch` 在 Worker 补货时先于推荐流被尝试（每个源
     10 分钟最多一次），通过 `PrefetchQueue.submitExtra` 入队——它**不**重置队列、**不**改
