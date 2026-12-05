@@ -151,6 +151,11 @@ object PrefetchEngine {
                     audioKey = audioKey,
                     qualityId = video.id,
                     height = video.height,
+                    // Exact byte lengths from the probe: `isFullyCached` compares the cached byte
+                    // count against these, which is what catches a track that was only partly
+                    // written. Without them a half download still looked playable.
+                    videoLength = videoProbe?.totalBytes ?: 0L,
+                    audioLength = audioProbe?.totalBytes ?: 0L,
                     savedAt = now,
                     // The feed never showed this video, so without a `lastSeenAt` the retention
                     // sweep treated every deep-page prefetch as "slid off the feed" and deleted it
@@ -168,6 +173,11 @@ object PrefetchEngine {
             return true
         } catch (e: TrackDownloader.YieldToPlayback) {
             Log.i(TAG, "paused for playback ${job.bvid}")
+            return false
+        } catch (e: TrackDownloader.IncompleteTrack) {
+            // Bytes stay on disk: the next attempt resumes and only refetches the gap. What must
+            // not happen is a metadata row, which would advertise an unplayable "cached" video.
+            Log.w(TAG, "incomplete download ${job.bvid}: ${e.message}")
             return false
         } catch (e: BiliApiException) {
             Log.w(TAG, "api error ${e.code} for ${job.bvid}: ${e.rawMessage}")

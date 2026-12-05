@@ -20,6 +20,7 @@ import app.bilibilisave.core.model.PlayInfo
 import app.bilibilisave.core.model.pickDashAudio
 import app.bilibilisave.core.model.pickDashVideo
 import app.bilibilisave.core.net.BiliConstants
+import app.bilibilisave.media.CodecSupport
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -138,10 +139,26 @@ private const val PLAY_TAG = "PlaySource"
      * connect timeout before falling back.
      *
      * `CachedMeta` is only written after both tracks finished downloading, so its presence
-     * already implies a complete download; the byte check guards against a wiped cache directory.
+     * already implies a complete download — **but only if the row carries the track lengths**. For
+     * rows that do, the byte count is compared against the real length, which is what catches the
+     * half-written track that used to be classified as playable ("there are some bytes under this
+     * key"). Rows written before [CachedMeta.videoLength] existed fall back to the weaker check.
      */
     fun isFullyCached(meta: CachedMeta): Boolean =
-        cachedBytes(meta.videoKey) > 0 && (meta.audioKey == null || cachedBytes(meta.audioKey) > 0)
+        trackComplete(meta.videoKey, meta.videoLength) &&
+            (meta.audioKey == null || trackComplete(meta.audioKey, meta.audioLength))
+
+    /**
+     * True when [key] holds at least [expected] bytes (or, when [expected] is unknown, any bytes).
+     *
+     * Contiguous prefix only: a hole in the middle means playback would have to fetch it from the
+     * network, and the signed URL in a persisted `CachedMeta` is long expired by then.
+     */
+    private fun trackComplete(key: String, expected: Long): Boolean {
+        val bytes = cachedBytes(key)
+        return if (expected > 0) bytes >= expected else bytes > 0
+    }
+
 
     /** Bytes already on disk for one track key. */
     fun cachedBytes(key: String): Long =
@@ -234,9 +251,11 @@ private const val PLAY_TAG = "PlaySource"
         bvid: String,
         cid: Long,
         metadata: MediaMetadata? = null,
+        /** Quality the caller asked for (`qn`); `0` means "whatever the manifest says". */
+        requestedQuality: Int = 0,
     ): MediaSource? {
         val dataSource = playingDataSourceFactory(client)
-        val video = pickVideo(info)
+        val video = pickVideo(info, requestedQuality)
         if (video != null) {
             // Logged without the signed query: which CDN a video resolved to is the first thing
             // to check when one specific video takes 15s to start while others are instant.
@@ -436,9 +455,17 @@ private const val PLAY_TAG = "PlaySource"
         return bytes
     }
 
-    fun pickVideo(info: PlayInfo): DashVideo? = pickDashVideo(info)
+    fun pickVideo(info: PlayInfo, requestedQuality: Int = 0): DashVideo? =
+        pickDashVideo(
+            info,
+            isPlayable = {
+                CodecSupport.supportsVideoCodecId(it.codecid) && !CodecSupport.isDolbyVision(it.codecs)
+            },
+            requestedQuality = requestedQuality,
+        )
 
-    fun pickAudio(info: PlayInfo): DashAudio? = pickDashAudio(info)
+    fun pickAudio(info: PlayInfo): DashAudio? =
+        pickDashAudio(info) { CodecSupport.supportsAudioCodecId(it.codecid, it.codecs) }
 }
 
 /**

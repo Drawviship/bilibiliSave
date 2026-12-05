@@ -118,6 +118,7 @@ import app.bilibilisave.playback.PlaybackService
 import app.bilibilisave.playback.PlaybackSession
 import app.bilibilisave.ui.motion.LocalMotion
 import app.bilibilisave.ui.motion.Motion
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -128,6 +129,9 @@ import kotlin.math.roundToLong
 /** Fraction of the duration after which a video counts as "finished". */
 private const val COMPLETE_RATIO = 0.9f
 
+/** Log tag for playback diagnostics; the one thing to grep when a video will not open. */
+private const val TAG_PLAYER = "PlayerScreen"
+
 /** How often playback progress is written to [WatchHistory]. */
 private const val PROGRESS_SAVE_INTERVAL_MS = 5000L
 
@@ -137,13 +141,27 @@ private const val UI_TICK_MS = 400L
 /** Playback speed while the video area is long-pressed, matching the official app. */
 private const val BOOST_SPEED = 3f
 
-/** Resume only when the saved position is meaningfully into the video. */
-private const val RESUME_MIN_MS = 5000L
-
 private const val MAX_DANMAKU_SEGMENTS = 20
 
 /** Pages the player fetches on its own; the worker fills the rest from the background. */
 private const val MAX_UI_REPLY_PAGES = 3
+
+/**
+ * Quality id used for the one automatic downgrade after a decoder failure.
+ *
+ * 64 is Bilibili's "720P" bucket, which every device with H.264 support can decode, and the
+ * manifest lists it for essentially every video. It is a safety net, not a preference: nothing
+ * else in the app asks for it.
+ */
+private const val FALLBACK_QN = 64
+
+/**
+ * How long a freshly prepared player may sit in `STATE_IDLE` before it counts as "did not open".
+ *
+ * `prepare()` leaves the player IDLE for a frame or two while the source is being resolved, so a
+ * zero tolerance would paint an error over every video that is starting normally.
+ */
+private const val IDLE_ERROR_GRACE_MS = 2500L
 
 @OptIn(UnstableApi::class)
 @Composable
@@ -159,6 +177,23 @@ fun PlayerScreen(
     val view = LocalView.current
 
     val exoPlayer = remember(context) { PlaybackSession.player(context) }
+
+    // This screen's identity on the process-wide player. Preparing a source claims it, leaving the
+    // composition releases it — and only when this screen is still the owner does the release
+    // stop playback. Without that, a navigation push raced: the incoming screen prepared its
+    // video, then the outgoing screen's `onDispose` stopped it, leaving a black picture with no
+    // error and no retry. See PlaybackSession.claim/releaseOwnership.
+    val ownerToken = remember(video.videoKey) { "player-${video.videoKey}-${System.nanoTime()}" }
+
+    // Position observed while *this* screen owned the player. `onDispose` writes it to history
+    // instead of reading the player, which by then may already be playing the next video.
+    var lastOwnedPosition by remember { mutableLongStateOf(0L) }
+    // When the current source was handed to the player, used to tell "still preparing" from
+    // "the player gave up without an error".
+    var playbackStartedAt by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    // Decoder failures get exactly one automatic downgrade; a broken pair of tracks must not
+    // turn into an endless reload loop.
+    var autoDowngradeTried by remember { mutableStateOf(false) }
 
     var isFullscreen by remember { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(true) }
@@ -184,6 +219,10 @@ fun PlayerScreen(
     var qualities by remember { mutableStateOf<List<String>>(emptyList()) }
     var qualityIds by remember { mutableStateOf<List<Int>>(emptyList()) }
     var selectedQualityIndex by remember { mutableStateOf(0) }
+    // The quality id actually installed, as opposed to the one the menu highlights. They differ
+    // when the server answers with a lower rendition than requested (not logged in, no 4K rights),
+    // and the switch logic must compare against what is really playing.
+    var playingQualityId by remember { mutableIntStateOf(0) }
     var currentPlayInfo by remember { mutableStateOf<PlayInfo?>(null) }
 
     var gestureHint by remember { mutableStateOf<String?>(null) }
@@ -215,6 +254,13 @@ fun PlayerScreen(
     var isBuffering by remember { mutableStateOf(false) }
     // True while a long-press is holding playback at 3x.
     var boosting by remember { mutableStateOf(false) }
+    // The PlayerView currently drawing the video. Held so `onDispose` can unbind it: leaving a
+    // stale surface attached to the shared player is how the next screen ended up with no picture.
+    var surfaceOwner by remember { mutableStateOf<PlayerView?>(null) }
+    // True while *this* screen drives the process-wide player. The surface is bound only then, so
+    // during a push transition the outgoing screen's view cannot steal the output back from the
+    // incoming one (Compose keeps recomposing it until the exit animation finishes).
+    var owningPlayback by remember { mutableStateOf(false) }
 
     // --- below-the-video panes -----------------------------------------------------------
     var selectedTab by remember { mutableStateOf(PlayerTab.INTRO) }
@@ -312,8 +358,12 @@ fun PlayerScreen(
             // player disposes this composable and rebuilds it on return; without a flush here the
             // rebuilt player resumes from the last 5s progress tick, or from zero when the user
             // leaves within five seconds.
-            val duration = exoPlayer.duration
-            val position = exoPlayer.currentPosition
+            //
+            // The position comes from the last tick *this* screen recorded, not from the player:
+            // by the time this runs the player may already belong to the screen that replaced us,
+            // and reading it then would write the next video's position into this video's history.
+            val position = lastOwnedPosition
+            val duration = exoPlayer.duration.takeIf { position > 0 && it > 0 } ?: durationMs
             if (duration > 0 && position > 0) {
                 WatchHistory.markWatched(
                     bvid = videoKey,
@@ -329,7 +379,18 @@ fun PlayerScreen(
             if (previousLightStatusBars != null) {
                 controller.isAppearanceLightStatusBars = previousLightStatusBars
             }
-            if (PlaybackGuard.exit()) {
+            // Stop playback only if this screen is still the one playing. A push composes the new
+            // screen before this one is disposed, so the new screen has already claimed the player
+            // and started its video; stopping here unconditionally is what produced an occasional
+            // black screen with no error. The player itself is process-wide and is never released.
+            val stoppedPlayback = PlaybackSession.releaseOwnership(ownerToken)
+            // The counter must be decremented either way — a screen that lost the player still
+            // stops being a foreground player.
+            val lastPlayerGone = PlaybackGuard.exit()
+            if (lastPlayerGone && stoppedPlayback) {
+                // Nothing is playing any more: let the background filler resume. When another
+                // player screen took over instead, prefetching must stay paused, or the worker
+                // starts competing for bandwidth with the video that is just loading.
                 ServiceLocator.ensureBackgroundFill()
             }
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -337,11 +398,13 @@ fun PlayerScreen(
                 WindowCompat.getInsetsController(act.window, act.window.decorView)
                     .show(WindowInsetsCompat.Type.systemBars())
             }
-            // The screen dismisses playback (back / opening an uploader space), so the media
-            // session is no longer needed. The player itself is process-wide and is not released
-            // here: background playback hands it to PlaybackService instead of tearing it down.
-            exoPlayer.stop()
-            PlaybackService.stop(context)
+            // The media session describes this playback; it goes away with it. Only when nobody
+            // else took the player over — a pushed screen owns its own playback and its own
+            // notification, and stopping the service here would kill the one the user is watching.
+            if (stoppedPlayback) PlaybackService.stop(context)
+            // Ownership is gone either way: if another screen took over, this view must stop
+            // redrawing the picture as soon as the exit animation ends.
+            owningPlayback = false
         }
     }
 
@@ -397,150 +460,64 @@ fun PlayerScreen(
             .build()
     }
 
+    // The playback state machine lives in PlaybackController: resolving the manifest, preferring a
+    // complete offline copy, claiming ownership of the process-wide player and describing failures.
+    // Keeping it out of the composable is what makes cancellation, stale results and ownership
+    // auditable; the screen only renders the result.
+    val controller = remember(video.videoKey, mediaMetadata) {
+        PlaybackController(
+            context = context.applicationContext,
+            player = exoPlayer,
+            video = video,
+            ownerToken = ownerToken,
+            mediaMetadata = mediaMetadata,
+        )
+    }
+
     suspend fun load(qn: Int, seekToMs: Long?, autoPlay: Boolean, cid: Long) {
-        if (cid <= 0) {
-            isLoading = false
-            errorText = "缺少 cid，无法解析播放地址"
-            return
-        }
         isLoading = true
         errorText = null
-
-        // A complete cache hit needs no network at all. Asking for a fresh `playurl` first made
-        // offline playback wait for a connect timeout before falling back to the local copy —
-        // which is exactly the "cached videos open slowly when offline" symptom.
-        //
-        // The cid check matters for multi-part uploads: `CachedMetaStore` keeps one row per video,
-        // so without it switching to part 2 would silently replay part 1's cached bytes.
-        val cachedMeta = CachedMetaStore.get(videoKey)?.takeIf { it.cid == cid }
-        val canPlayLocal = cachedMeta != null && qn == 127 &&
-            withContext(Dispatchers.IO) { VodCache.isFullyCached(cachedMeta) }
-        if (cachedMeta != null && canPlayLocal) {
-            val localSource = VodCache.buildMediaSourceFromMeta(
-                cachedMeta,
-                ServiceLocator.mediaClient,
-                metadata = mediaMetadata,
-            )
-            if (localSource != null) {
-                exoPlayer.setMediaSource(localSource)
-                exoPlayer.prepare()
-                val resumeAt = seekToMs ?: resumePositionMs(videoKey, cachedMeta.duration * 1000)
-                if (resumeAt > 0) exoPlayer.seekTo(resumeAt)
-                exoPlayer.setPlaybackSpeed(speed)
-                exoPlayer.playWhenReady = autoPlay
-                playingFromCache = true
-                // The cache holds exactly one rendition. Showing the previously selected quality
-                // (or an empty label) would claim a stream that is not playing, so the controls
-                // are given the cached rendition's real label instead.
-                qualities = listOf(cachedQualityLabel(cachedMeta))
-                qualityIds = emptyList()
-                selectedQualityIndex = 0
-                currentPlayInfo = null
-                isLoading = false
-                WatchHistory.markWatched(
-                    videoKey,
-                    progressMs = 0,
-                    durationMs = (exoPlayer.duration.takeIf { it > 0 })
-                        ?: cachedMeta.duration * 1000,
-                    title = video.title,
-                    cover = video.cover,
-                    upName = video.owner?.name,
-                    cid = cachedMeta.cid,
-                    opened = true,
-                )
-                return
-            }
+        // No `finally` here on purpose: a cancelled (superseded) load must not clear `isLoading`,
+        // because the newer attempt has already set it and is still working. Clearing it early
+        // showed a black picture with no "正在解析播放地址" overlay while the newer load ran.
+        val result = try {
+            controller.load(qn = qn, seekToMs = seekToMs, autoPlay = autoPlay, cid = cid)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         }
+        if (result.error != null) {
+            isLoading = false
+            errorText = result.error
+            return
+        }
+        // A result with nothing in it means a newer attempt superseded this one; touching the
+        // state here would overwrite the newer attempt's menu and labels.
+        if (result.qualities.isEmpty() && result.qualityIds.isEmpty() && result.info == null && !result.fromCache) {
+            return
+        }
+        isLoading = false
+        playingFromCache = result.fromCache
+        currentPlayInfo = result.info
+        qualities = result.qualities
+        qualityIds = result.qualityIds
+        selectedQualityIndex = result.selectedQualityIndex
+        playingQualityId = result.installedQualityId
+        owningPlayback = PlaybackSession.isOwner(ownerToken)
+        playbackStartedAt = System.currentTimeMillis()
+        if (result.startedAtMs > 0) lastOwnedPosition = result.startedAtMs
+        // Re-apply the chosen speed after every (re)load: `prepare()` on a fresh source resets the
+        // speed to 1x, so switching quality or part used to silently drop the user's 1.5x.
+        exoPlayer.setPlaybackSpeed(speed)
+    }
 
-        runCatching { ServiceLocator.api.playUrl(videoKey, cid, qn) }
-            .onSuccess { info ->
-                playingFromCache = false
-                currentPlayInfo = info
-                qualities = info.acceptDescription
-                qualityIds = info.acceptQuality
-                val index = info.acceptQuality.indexOf(info.quality)
-                if (index >= 0) selectedQualityIndex = index
-
-                val source = VodCache.buildMediaSource(
-                    info = info,
-                    client = ServiceLocator.mediaClient,
-                    bvid = videoKey,
-                    cid = cid,
-                    metadata = mediaMetadata,
-                )
-                if (source == null) {
-                    errorText = "没有可用的播放地址（可能需要登录或该视频受限）"
-                } else {
-                    exoPlayer.setMediaSource(source)
-                    exoPlayer.prepare()
-                    val resumeAt = seekToMs ?: resumePositionMs(videoKey, info.timelength)
-                    if (resumeAt > 0) exoPlayer.seekTo(resumeAt)
-                    exoPlayer.setPlaybackSpeed(speed)
-                    exoPlayer.playWhenReady = autoPlay
-                }
-                isLoading = false
-                WatchHistory.markWatched(
-                    videoKey,
-                    progressMs = 0,
-                    // `timelength` is authoritative; the feed snapshot is 0 for uploader-space
-                    // entries, which used to leave the history record with duration 0 and therefore
-                    // "already completed" from the very first second.
-                    durationMs = info.timelength.takeIf { it > 0 }
-                        ?: (video.durationSeconds * 1000).takeIf { it > 0 }
-                        ?: 0L,
-                    title = video.title,
-                    cover = video.cover,
-                    upName = video.owner?.name,
-                    cid = cid,
-                    opened = true,
-                )
-            }
-            .onFailure { error ->
-                // Offline / API failure: fall back to persisted metadata. A complete cache hit
-                // never touches the network, which is what makes airplane-mode playback work.
-                val meta = CachedMetaStore.get(videoKey)?.takeIf { it.cid == cid }
-                val cachedSource = meta?.let {
-                    VodCache.buildMediaSourceFromMeta(
-                        it,
-                        ServiceLocator.mediaClient,
-                        metadata = mediaMetadata,
-                    )
-                }
-                if (cachedSource != null) {
-                    exoPlayer.setMediaSource(cachedSource)
-                    exoPlayer.prepare()
-                    val resumeAt = seekToMs
-                        ?: resumePositionMs(videoKey, meta.duration * 1000)
-                    if (resumeAt > 0) exoPlayer.seekTo(resumeAt)
-                    exoPlayer.setPlaybackSpeed(speed)
-                    exoPlayer.playWhenReady = autoPlay
-                    playingFromCache = true
-                    // The manifest we asked for failed, and the cache only has one rendition.
-                    // Keeping the old quality list would label the playing stream with whatever
-                    // the menu last showed (often a lower quality than the cached copy).
-                    qualities = listOf(cachedQualityLabel(meta))
-                    qualityIds = emptyList()
-                    selectedQualityIndex = 0
-                    currentPlayInfo = null
-                    WatchHistory.markWatched(
-                        videoKey,
-                        progressMs = 0,
-                        durationMs = meta.duration * 1000,
-                        title = video.title,
-                        cover = video.cover,
-                        upName = video.owner?.name,
-                        cid = meta.cid,
-                        opened = true,
-                    )
-                } else {
-                    errorText = if (!ServiceLocator.isOnline(context)) {
-                        "当前没有网络，而这个视频没有缓存"
-                    } else {
-                        error.message ?: "播放地址获取失败"
-                    }
-                }
-                isLoading = false
-            }
+    suspend fun retryLoad() {
+        autoDowngradeTried = false
+        load(
+            qn = 127,
+            seekToMs = lastOwnedPosition.takeIf { it > 0 },
+            autoPlay = true,
+            cid = resolvedCid,
+        )
     }
 
     /**
@@ -573,9 +550,14 @@ fun PlayerScreen(
         resolvedCid = page.cid
         playingFromCache = false
         errorText = null
+        // A part switch is a new video: the decoder-failure downgrade counter applies per part.
+        autoDowngradeTried = false
         danmakuItems = emptyList()
         danmakuFromCache = false
-        exoPlayer.stop()
+        // No `exoPlayer.stop()` here: `load()` installs a new source, and calling stop() first put
+        // the player in IDLE while this screen still owned it — the ticker then reported "播放器没能
+        // 打开这个视频" for the second the manifest took to arrive.
+        owningPlayback = false
         scope.launch {
             load(qn = 127, seekToMs = 0, autoPlay = true, cid = page.cid)
         }
@@ -586,13 +568,21 @@ fun PlayerScreen(
     LaunchedEffect(videoKey, video.cid, reloadKey) {
         if (resolvedCid <= 0) {
             isLoading = true
-            val detail = runCatching { ServiceLocator.api.videoDetail(videoKey) }.getOrNull()
-            val cid = detail?.pages?.firstOrNull()?.cid ?: 0L
+            val payload = runCatching { ServiceLocator.api.videoDetail(videoKey) }.getOrNull()
+            val cid = payload?.pages?.firstOrNull()?.cid ?: 0L
             if (cid > 0) resolvedCid = cid
-            detail?.dimension?.let { dim ->
+            payload?.dimension?.let { dim ->
                 if (dim.width > 0 && dim.height > 0) {
                     videoAspect = dim.width.toFloat() / dim.height
                 }
+            }
+            // The detail payload is used by the 简介 pane as well; handing it over here avoids a
+            // second identical `view` request in the same second. Player + detail + related +
+            // comments + danmaku all fire on entry, and the extra request only adds pressure to a
+            // rate limit whose symptom reaches the user as "this video will not open".
+            payload?.let { fresh ->
+                detail = fresh
+                withContext(Dispatchers.IO) { CommentStore.writeDetail(videoKey, fresh) }
             }
         }
         // `reloadKey > 0` means the network just came back. Only retry when the previous attempt
@@ -752,19 +742,25 @@ fun PlayerScreen(
     }
 
     // Description: cached copy first so an offline video still shows its 简介, then refreshed.
+    //
+    // Skipped when the cid-resolution effect already fetched the same payload (uploader-space
+    // entries, and any video opened from a list endpoint that does not carry a cid): two identical
+    // `view` calls in the same second are pure rate-limit pressure.
     LaunchedEffect(videoKey, reloadKey) {
         detailLoading = true
         withContext(Dispatchers.IO) { CommentStore.readDetail(videoKey) }?.let { cached ->
             detail = cached
             cached.dimension?.let { applyAspect(it.width, it.height) }
         }
-        runCatching { ServiceLocator.api.videoDetail(videoKey) }
-            .onSuccess { fresh ->
-                detail = fresh
-                fresh.dimension?.let { applyAspect(it.width, it.height) }
-                withContext(Dispatchers.IO) { CommentStore.writeDetail(videoKey, fresh) }
-            }
-            .onFailure { android.util.Log.w("PlayerDetail", "view failed for $videoKey", it) }
+        if (detail == null) {
+            runCatching { ServiceLocator.api.videoDetail(videoKey) }
+                .onSuccess { fresh ->
+                    detail = fresh
+                    fresh.dimension?.let { applyAspect(it.width, it.height) }
+                    withContext(Dispatchers.IO) { CommentStore.writeDetail(videoKey, fresh) }
+                }
+                .onFailure { android.util.Log.w("PlayerDetail", "view failed for $videoKey", it) }
+        }
         detailLoading = false
     }
 
@@ -844,21 +840,57 @@ fun PlayerScreen(
             if (!scrubbing) {
                 val duration = exoPlayer.duration
                 if (duration > 0) durationMs = duration
-                positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                val position = exoPlayer.currentPosition.coerceAtLeast(0L)
+                positionMs = position
+                // Remembered for `onDispose`: by then the player may already be playing the video
+                // the next screen opened, so reading `currentPosition` there would be wrong.
+                if (PlaybackSession.isOwner(ownerToken) && position > 0) lastOwnedPosition = position
             }
             isPlaying = exoPlayer.isPlaying
             isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING
+            // A source that produced no playable tracks ends up IDLE without ever raising an error,
+            // which used to be a black screen with nothing on it and no way out. The grace period
+            // matters: `prepare()` leaves the player in IDLE for a frame or two before it reaches
+            // BUFFERING, and reporting that would paint an error over a video that is starting fine.
+            if (isPlaying && errorText != null && !isBuffering) {
+                // Playback recovered (or the error was transient): a stale red line under a
+                // running video is worse than no line at all.
+                errorText = null
+            } else if (exoPlayer.playbackState == Player.STATE_IDLE &&
+                // Only while this screen drives the player: during a push the outgoing screen is
+                // still ticking, and the incoming video is legitimately IDLE for a moment.
+                PlaybackSession.isOwner(ownerToken) &&
+                !isLoading &&
+                errorText == null &&
+                System.currentTimeMillis() - playbackStartedAt > IDLE_ERROR_GRACE_MS
+            ) {
+                errorText = "播放器没能打开这个视频"
+            }
         }
     }
 
     // Network-level playback failures (Wi-Fi dropped mid-stream) must reach the UI, otherwise the
     // player just sits on a frozen frame until the buffer runs dry.
+    //
+    // Every other error code is surfaced too; it used to be swallowed. A decoder init failure on a
+    // rendition this device cannot decode, a container/parse failure and an HTTP 403 all looked
+    // identical from the outside — a frozen black picture, no message, no retry.
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 // Playback has started: bring up the media session so the stream survives the app
                 // going to the background and the notification can control it. Start is idempotent.
                 if (isPlaying) PlaybackService.start(context)
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                // A finished video stops with the controls still hidden (they auto-hide while
+                // playing), so the user is left on a frozen last frame with no visible way to
+                // replay. Bring them back.
+                if (playbackState == Player.STATE_ENDED) {
+                    controlsVisible = true
+                    isPlaying = false
+                }
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -870,6 +902,37 @@ fun PlayerScreen(
                 if (networkRelated) {
                     NetworkMonitor.reportFailure()
                     errorText = "网络中断了，连接恢复后会自动继续"
+                    return
+                }
+                val decoderFailed = error.errorCode ==
+                    PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
+                if (decoderFailed && !autoDowngradeTried) {
+                    // Most likely the richest rendition (4K HEVC, Dolby Vision, AV1) has no decoder
+                    // on this device. One automatic retry a few steps down beats an error the user
+                    // cannot act on.
+                    autoDowngradeTried = true
+                    errorText = null
+                    isLoading = true
+                    scope.launch {
+                        delay(80)
+                        load(
+                            qn = FALLBACK_QN,
+                            seekToMs = lastOwnedPosition.takeIf { it > 0 },
+                            autoPlay = true,
+                            cid = resolvedCid,
+                        )
+                    }
+                    return
+                }
+                errorText = when {
+                    decoderFailed -> "这台设备无法解码该清晰度，点重试可换低清晰度"
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->
+                        "视频地址已失效（CDN 拒绝访问）"
+                    else -> "播放失败（${error.errorCode}）"
                 }
             }
         }
@@ -920,12 +983,14 @@ fun PlayerScreen(
     }
 
     // Auto-delete only happens once playback is over: removing bytes from under a running
-    // decoder would abort the stream the user is still watching.
+    // decoder would abort the stream the user is still watching. The delete runs off the main
+    // thread — a 1080P entry is hundreds of megabytes and `removeCached` walks every key.
     DisposableEffect(Unit) {
         onDispose {
             if (pendingDelete && !deleteDone && ServiceLocator.settings.deleteAfterWatch) {
                 deleteDone = true
-                CachedMetaStore.get(videoKey)?.let { VodCache.removeCached(it) }
+                val meta = CachedMetaStore.get(videoKey) ?: return@onDispose
+                CoroutineScope(Dispatchers.IO).launch { VodCache.removeCached(meta) }
             }
         }
     }
@@ -999,16 +1064,48 @@ fun PlayerScreen(
                 fullHeight
             }
             Box(modifier = Modifier.fillMaxWidth().height(stageHeight)) {
+            // The surface has to follow `player` *and* be handed over cleanly. During a
+            // push transition two player screens exist at once and both of these views were
+            // attached to the same ExoPlayer; whichever bound last owned the output, and when the
+            // outgoing one was disposed it tore its surface down under the incoming one — a black
+            // picture. Re-attaching on every recomposition plus detaching on dispose keeps at most
+            // one surface bound, and the newest screen always wins.
+            DisposableEffect(exoPlayer) {
+                onDispose {
+                    val view = surfaceOwner
+                    if (view != null) {
+                        // Unbind only if this view still drives the player: during a transition the
+                        // incoming screen may already have bound its own, and clearing here would
+                        // blank the picture the user is now watching.
+                        if (view.player === exoPlayer && !PlaybackSession.isOwner(ownerToken)) {
+                            view.player = null
+                        }
+                    }
+                }
+            }
             AndroidView(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
-                        player = exoPlayer
                         useController = false
                         resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                         setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                        surfaceOwner = this
+                        // Only bind if this screen actually owns playback; binding a player that
+                        // another screen drives makes a second surface fight for the decoder.
+                        if (owningPlayback) player = exoPlayer
                     }
                 },
-                update = { playerView -> playerView.player = exoPlayer },
+                update = { playerView ->
+                    surfaceOwner = playerView
+                    // Follow ownership, not just existence: the surface is bound when this screen
+                    // starts its own playback and released when another screen takes over.
+                    val shouldBind = owningPlayback && PlaybackSession.isOwner(ownerToken)
+                    if (shouldBind && playerView.player == null) {
+                        playerView.player = exoPlayer
+                    } else if (!shouldBind && playerView.player != null) {
+                        playerView.player = null
+                    }
+                },
                 modifier = Modifier.fillMaxSize(),
             )
 
@@ -1288,6 +1385,10 @@ fun PlayerScreen(
                         scrubbing = false
                     },
                     onPlayPause = {
+                        // `play()` from ENDED does nothing: the player stays on the last frame and
+                        // the button looks broken. Restarting from the beginning is what the user
+                        // means by "press play" on a finished video.
+                        if (exoPlayer.playbackState == Player.STATE_ENDED) exoPlayer.seekTo(0)
                         if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
                         controlsVisible = true
                     },
@@ -1299,7 +1400,11 @@ fun PlayerScreen(
                     onToggleFullscreen = { isFullscreen = !isFullscreen },
                     onSelectQuality = { index ->
                         val qn = qualityIds.getOrNull(index)
-                        if (qn != null && qn != currentPlayInfo?.quality) {
+                        // Compare against the quality that is actually playing, not the one the
+                        // server echoed: with the selection fixed, `info.quality` can differ from
+                        // the requested qn, and comparing to it made a real switch look like a
+                        // no-op (or triggered a pointless reload).
+                        if (qn != null && qn != playingQualityId) {
                             selectedQualityIndex = index
                             val resumeAt = exoPlayer.currentPosition
                             val wasPlaying = exoPlayer.isPlaying
@@ -1394,6 +1499,20 @@ fun PlayerScreen(
                         listState = introListState,
                         onOpenSpace = onOpenSpace,
                         onOpenVideo = onOpenVideo,
+                        onRetryPlayback = {
+                            // A cold failure used to be a dead end: the only way out was leaving
+                            // the screen and opening the video again. Retrying re-resolves the
+                            // manifest (a fresh signed URL) and clears the decoder-downgrade flag.
+                            autoDowngradeTried = false
+                            scope.launch {
+                                load(
+                                    qn = 127,
+                                    seekToMs = lastOwnedPosition.takeIf { it > 0 },
+                                    autoPlay = true,
+                                    cid = resolvedCid,
+                                )
+                            }
+                        },
                     )
 
                     PlayerTab.COMMENTS -> CommentPane(
@@ -1446,35 +1565,6 @@ private enum class GestureMode { NONE, SEEK, BRIGHTNESS, VOLUME }
 
 /** Layout fallback used until the real aspect ratio is known. */
 private val DEFAULT_ASPECT = 16f / 9f
-
-/**
- * Label for the one rendition a cached video holds.
- *
- * The cache stores a single quality (whatever the prefetcher downloaded), so after falling back to
- * it the controls must say what is actually playing instead of keeping the quality the menu was
- * on before the network attempt failed.
- */
-private fun cachedQualityLabel(meta: CachedMeta): String = when {
-    meta.height >= 2160 -> "4K（已缓存）"
-    meta.height >= 1440 -> "2K（已缓存）"
-    meta.height >= 1080 -> "1080P（已缓存）"
-    meta.height >= 720 -> "720P（已缓存）"
-    meta.height >= 480 -> "480P（已缓存）"
-    meta.height > 0 -> "${meta.height}P（已缓存）"
-    else -> "已缓存"
-}
-
-/**
- * Resume position for a fresh playback: the saved progress, but only when it is meaningfully
- * into the video and not already at the end (a finished video should restart).
- */
-private fun resumePositionMs(videoKey: String, durationMs: Long): Long {
-    val saved = WatchHistory.get(videoKey) ?: return 0L
-    val duration = durationMs.takeIf { it > 0 } ?: saved.durationMs
-    if (saved.progressMs < RESUME_MIN_MS) return 0L
-    if (duration > 0 && saved.progressMs >= duration * 0.95f) return 0L
-    return saved.progressMs
-}
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this

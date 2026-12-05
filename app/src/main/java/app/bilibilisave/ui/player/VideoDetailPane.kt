@@ -183,6 +183,7 @@ fun IntroPane(
     modifier: Modifier = Modifier,
     onOpenSpace: (mid: Long, name: String, face: String?) -> Unit = { _, _, _ -> },
     onOpenVideo: (FeedItem) -> Unit = {},
+    onRetryPlayback: () -> Unit = {},
 ) {
     // A `LazyColumn` instead of the old `Column`: the related list is appended below the
     // description, and with a plain Column everything past the fold was clipped and unreachable.
@@ -203,6 +204,7 @@ fun IntroPane(
                 playingFromCache = playingFromCache,
                 errorText = errorText,
                 onOpenSpace = onOpenSpace,
+                onRetryPlayback = onRetryPlayback,
             )
         }
 
@@ -262,6 +264,7 @@ private fun IntroHeader(
     playingFromCache: Boolean,
     errorText: String?,
     onOpenSpace: (mid: Long, name: String, face: String?) -> Unit,
+    onRetryPlayback: () -> Unit,
 ) {
     Column {
         Text(
@@ -356,12 +359,31 @@ private fun IntroHeader(
         }
 
         errorText?.let { message ->
-            Text(
-                text = message,
-                color = MaterialTheme.colorScheme.error,
-                fontSize = 12.sp,
-                modifier = Modifier.padding(top = 10.dp),
-            )
+            // The message is now a retry affordance, not a dead end: a failed manifest or a
+            // dead CDN used to leave the user with a red sentence and no way forward except
+            // leaving the screen and opening the video again.
+            Row(
+                modifier = Modifier
+                    .padding(top = 10.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onRetryPlayback)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = message,
+                    color = MaterialTheme.colorScheme.error,
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = "重试",
+                    color = MaterialTheme.colorScheme.primary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
         }
 
         HorizontalDivider(

@@ -78,25 +78,59 @@ data class Durl(
 /**
  * Picks the playable DASH video track.
  *
- * Tallest quality first, AVC preferred (widest decoder support). Among tracks that are otherwise
- * equal, one whose `baseUrl` is already a regular CDN wins over a P2P one: P2P nodes are refused
- * on some networks, and the server usually lists a sibling track at the same quality served from
- * a normal CDN.
+ * Order of preference:
+ *  1. the rendition the manifest says is playing (`info.quality`), so a quality switch actually
+ *     switches instead of silently replaying the tallest track;
+ *  2. the tallest height that [isPlayable] accepts;
+ *  3. AVC over HEVC/AV1 at that height (widest decoder support);
+ *  4. a regular CDN `baseUrl` over a P2P one — P2P nodes are refused on some networks.
+ *
+ * [isPlayable] exists because the manifest lists renditions the *account* may have but the
+ * *device* cannot decode (Dolby Vision, 8K HEVC, AV1 on older chips). Selecting one of those made
+ * ExoPlayer fail at decoder init and left the screen black, which is the "some videos never load"
+ * report. Callers pass [app.bilibilisave.media.CodecSupport] here.
  */
-fun pickDashVideo(info: PlayInfo): DashVideo? {
+fun pickDashVideo(
+    info: PlayInfo,
+    isPlayable: (DashVideo) -> Boolean = { true },
+    requestedQuality: Int = 0,
+): DashVideo? {
     val videos = info.dash?.video.orEmpty().filter { it.url.isNotBlank() }
     if (videos.isEmpty()) return null
-    val tallestHeight = videos.maxOf { it.height }
-    val tallest = videos.filter { it.height == tallestHeight }
+    // The quality the caller asked for wins over the one the server echoed back: a switch to 480P
+    // that the server answers with `quality` still describing the previous rendition used to keep
+    // playing the tallest track, which looked exactly like "switching quality does nothing".
+    val wanted = requestedQuality.takeIf { it > 0 && it != QN_BEST } ?: info.quality
+    if (wanted > 0) {
+        videos.firstOrNull { it.id == wanted && isPlayable(it) }?.let { return it }
+    }
+    val playable = videos.filter(isPlayable).ifEmpty { videos }
+    // Falling back to the whole list is deliberate: an older codec classification must never make
+    // a video unopenable. It only ever costs us the "best" choice, not playback itself.
+    val tallestHeight = playable.maxOf { it.height }
+    val tallest = playable.filter { it.height == tallestHeight }
     val candidates = tallest.filter { it.codecid == DASH_CODEC_AVC }.ifEmpty { tallest }
     return candidates.firstOrNull { it.preferredUrl == it.url } ?: candidates.first()
 }
 
+/** `qn=127` means "the best rendition this account may watch", not a specific track id. */
+const val QN_BEST = 127
+
 private const val DASH_CODEC_AVC = 7
 
-/** Picks the audio track: Bilibili lists one per quality, and the highest id is the best one. */
-fun pickDashAudio(info: PlayInfo): DashAudio? =
-    info.dash?.audio.orEmpty().filter { it.url.isNotBlank() }.maxByOrNull { it.id }
+/**
+ * Picks the audio track: Bilibili lists one per quality, and the highest id is the best one —
+ * *except* when that id is a Dolby/FLAC track this device cannot decode. Those are the highest ids
+ * in some responses, so "take the max" preferentially selected the one that fails to open.
+ */
+fun pickDashAudio(
+    info: PlayInfo,
+    isPlayable: (DashAudio) -> Boolean = { true },
+): DashAudio? {
+    val audio = info.dash?.audio.orEmpty().filter { it.url.isNotBlank() }
+    if (audio.isEmpty()) return null
+    return audio.filter(isPlayable).ifEmpty { audio }.maxByOrNull { it.id }
+}
 
 /**
  * `.mcdn.bilivideo.` marks Bilibili's P2P CDN. Those nodes are unreachable on some networks

@@ -35,6 +35,17 @@ data class CachedMeta(
     val audioKey: String? = null,
     val qualityId: Int = 0,
     val height: Int = 0,
+    /**
+     * Exact byte length of each track as reported by the CDN probe.
+     *
+     * Without them "is this cached?" could only ask "are there *any* bytes under this key", which
+     * is true for a half-written track too: a download killed mid-flight, a span the evictor
+     * removed from the middle, or a copy interrupted by a crash all left a row that claimed to be
+     * playable and then failed at `prepare()`. `0` means "unknown" (rows written before these
+     * fields existed) and falls back to the old, weaker check.
+     */
+    val videoLength: Long = 0,
+    val audioLength: Long = 0,
     val savedAt: Long = 0,
     /**
      * Last time this video was observed in the recommendation feed (or played).

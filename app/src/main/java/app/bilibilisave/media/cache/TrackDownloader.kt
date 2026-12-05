@@ -111,6 +111,9 @@ object TrackDownloader {
         val split = probe?.takeIf { it.supportsRange && it.totalBytes >= MIN_PARALLEL_BYTES }
         if (split == null || parallelism <= 1) {
             downloadWhole(client, url, key, onBytes)
+            // The whole-track path cannot tell "the server closed early" from "done", so verify
+            // against the probed length before the caller records a cache row for it.
+            probe?.let { verifyComplete(key, it.totalBytes) }
             return@withContext
         }
 
@@ -118,6 +121,7 @@ object TrackDownloader {
             .filterNot { isRangeCached(key, it) }
         if (pending.isEmpty()) {
             Log.i(TAG, "$key already complete")
+            verifyComplete(key, split.totalBytes)
             return@withContext
         }
         Log.i(
@@ -140,6 +144,20 @@ object TrackDownloader {
                 }
             }.awaitAll()
         }
+        verifyComplete(key, split.totalBytes)
+    }
+
+    /**
+     * Fails the download when the bytes on disk do not cover [expected].
+     *
+     * Truncated responses and interrupted spans both used to be recorded as finished tracks: the
+     * row then claimed a complete cache entry, the cache page listed it, and opening it played a
+     * few seconds and stopped (or waited for a network hole to be filled from an expired URL).
+     */
+    private fun verifyComplete(key: String, expected: Long) {
+        if (expected <= 0) return
+        val actual = VodCache.cachedBytes(key)
+        if (actual < expected) throw IncompleteTrack(key, expected, actual)
     }
 
     /** Whole-track sequential download, used when the CDN ignores `Range` or the file is small. */
@@ -239,6 +257,17 @@ object TrackDownloader {
 
     /** Thrown when playback started mid-download; the job yields instead of competing for bandwidth. */
     class YieldToPlayback : Exception("playback started")
+
+    /**
+     * Thrown when a track finished downloading but the bytes on disk do not cover it.
+     *
+     * Called out separately from a network error because it is a *corruption* signal: the job must
+     * not record metadata for it, otherwise the video looks cached and then fails at `prepare()`.
+     * The partial bytes are kept (the next attempt resumes from them and only refetches the gap).
+     */
+    class IncompleteTrack(key: String, expected: Long, actual: Long) : Exception(
+        "incomplete $key: expected ${expected}B, cached ${actual}B",
+    )
 
     /**
      * Forwards only *network* bytes to the meter. Reading an already-cached span goes through a
