@@ -1140,31 +1140,25 @@ private fun ThreadReplyRow(
  * competed with the level badge for that line. A chip next to the like count says what it is: a
  * badge about *this* comment, granted by the uploader (`up_action.like` from the server, and only
  * true for the comments they actually liked).
+ *
+ * Kept deliberately quiet: no glyph (a second thumb next to the like button reads as another
+ * button) and only the faintest wash of the accent colour behind the words. The words themselves
+ * keep the full accent colour — the chip has to stay legible at 9sp, so only the background is
+ * toned down, not the text.
  */
 @Composable
 private fun UpLikedTag(compact: Boolean, modifier: Modifier = Modifier) {
     val accent = MaterialTheme.colorScheme.primary
-    Row(
+    Text(
+        text = "UP主觉得很赞",
+        color = accent,
+        fontSize = 9.sp,
+        maxLines = 1,
         modifier = modifier
-            .clip(RoundedCornerShape(50))
-            .background(accent.copy(alpha = 0.12f))
-            .padding(horizontal = if (compact) 4.dp else 6.dp, vertical = 1.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        VecIcon(
-            pathData = BiliIcons.LIKE,
-            tint = accent,
-            size = if (compact) 8.dp else 9.dp,
-            viewBox = BiliIcons.LIKE_VIEWBOX,
-        )
-        Spacer(Modifier.width(2.dp))
-        Text(
-            text = "UP主觉得很赞",
-            color = accent,
-            fontSize = 9.sp,
-            maxLines = 1,
-        )
-    }
+            .clip(RoundedCornerShape(3.dp))
+            .background(accent.copy(alpha = 0.05f))
+            .padding(horizontal = if (compact) 4.dp else 5.dp, vertical = 1.dp),
+    )
 }
 
 /**
