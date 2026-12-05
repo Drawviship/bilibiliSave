@@ -57,6 +57,17 @@ data class CachedMeta(
     val lastSeenAt: Long = 0,
     /** Consecutive feed refreshes in which this video did not appear. */
     val missStreak: Int = 0,
+    /**
+     * Version of the persisted layout this row was written with.
+     *
+     * Every field above has a default, so adding one is *usually* backward compatible — but
+     * "usually" was the whole problem: a change that alters the meaning of an existing field (the
+     * `lastSeenAt` case, where `0` had to be reinterpreted as "never seen" rather than "very
+     * stale") can only be handled by guessing. With a version tag the migration in
+     * [CachedMetaStore.init] can branch on the number instead. Rows written before this field
+     * existed decode as `0`, which is exactly the pre-versioning layout.
+     */
+    val schemaVersion: Int = 0,
 )
 
 /**
@@ -69,6 +80,16 @@ data class CachedMeta(
  * (`tmp` + rename), so a crash can never leave a truncated index.
  */
 object CachedMetaStore {
+
+    /**
+     * Layout version written into new rows.
+     *
+     * Bump this whenever the *meaning* of a persisted field changes, not merely when one is added
+     * (added fields have defaults and old rows decode fine). The migration below branches on it,
+     * so a future change can rewrite old rows instead of guessing what a default meant. See
+     * `docs/VERSIONING.md` §6.
+     */
+    const val CURRENT_SCHEMA = 1
 
     private const val FILE_NAME = "cached_meta.json"
     private const val LEGACY_PREFS = "bili_cache_meta"
@@ -146,14 +167,24 @@ object CachedMetaStore {
         Log.i(TAG, "index loaded: ${cache.size} entries (filePresent=$filePresent, loadFailed=$loadFailed)")
         var migrated = false
         cache.replaceAll { _, meta ->
-            if (meta.lastSeenAt <= 0L && meta.savedAt > 0L) {
+            var row = meta
+            // Version migrations. Rows from before `schemaVersion` existed decode as 0, which is
+            // the 0.7.x layout: `lastSeenAt` was added in 0.2.3 and every row that predates it
+            // carries 0 there, so seed it from `savedAt` rather than treating it as "never seen"
+            // (which the retention sweep would then keep forever).
+            if (row.schemaVersion < CURRENT_SCHEMA) {
+                if (row.lastSeenAt <= 0L && row.savedAt > 0L) {
+                    row = row.copy(lastSeenAt = row.savedAt)
+                }
+                row = row.copy(schemaVersion = CURRENT_SCHEMA)
                 migrated = true
-                meta.copy(lastSeenAt = meta.savedAt)
-            } else {
-                meta
             }
+            row
         }
-        if (migrated) persistNow()
+        if (migrated) {
+            Log.i(TAG, "index migrated to schema $CURRENT_SCHEMA")
+            persistNow()
+        }
     }
 
     private fun migrateLegacy(context: Context) {

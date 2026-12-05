@@ -132,12 +132,6 @@ class BiliCookieJar(
 
     fun has(name: String): Boolean = cookies.containsKey(name)
 
-    /** Raw `k=v; k=v` header used by media3's data source (no CookieJar there). */
-    fun cookieHeader(): String =
-        cookies.entries
-            .filter { (name, value) -> !isInternal(name) && value.isNotBlank() }
-            .joinToString("; ") { "${it.key}=${it.value}" }
-
     fun snapshot(): Map<String, String> =
         cookies.filterKeys { !isInternal(it) }.let(::LinkedHashMap)
 

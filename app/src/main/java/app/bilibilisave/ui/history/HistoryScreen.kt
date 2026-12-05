@@ -140,6 +140,17 @@ fun HistoryScreen(onOpenVideo: (FeedItem) -> Unit = {}) {
                         cursor?.max?.let { cursorMax = it }
                         cursor?.viewAt?.let { cursorViewAt = it }
                     }
+                    if (notice?.startsWith("翻页失败") == true) notice = null
+                }
+                .onFailure { e ->
+                    // Swallowing this made a failed page look identical to the end of the list:
+                    // the spinner disappeared, nothing moved, and the user had no idea whether
+                    // to keep scrolling or to retry.
+                    notice = if (e is BiliApiException && e.isRiskControlled) {
+                        "翻页失败（${e.code} 风控），稍后再试"
+                    } else {
+                        "翻页失败：${e.message ?: "网络不可用"}"
+                    }
                 }
             loadingMore = false
         }
@@ -276,7 +287,15 @@ fun HistoryScreen(onOpenVideo: (FeedItem) -> Unit = {}) {
                                     append(" · ")
                                     append(formatWhen(item.viewAt * 1000))
                                 },
-                                onClick = { onOpenVideo(item.toFeedItem()) },
+                                badge = item.unsupportedLabel,
+                                // Live rooms and bangumi episodes have no archive aid; see
+                                // HistoryItem.playable. Passing null disables the row instead of
+                                // opening an unrelated video.
+                                onClick = if (item.playable) {
+                                    { onOpenVideo(item.toFeedItem()) }
+                                } else {
+                                    null
+                                },
                             )
                         }
                     }
@@ -324,7 +343,9 @@ private fun HistoryRow(
     subtitle: String,
     fraction: Float,
     progressText: String,
-    onClick: () -> Unit,
+    /** Non-null for rows the player cannot open (live room, bangumi, article …). */
+    badge: String? = null,
+    onClick: (() -> Unit)?,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val motion = LocalMotion.current
@@ -339,7 +360,11 @@ private fun HistoryRow(
             .clickable(
                 interactionSource = interaction,
                 indication = LocalIndication.current,
-                onClick = onClick,
+                // A live room or bangumi row has no archive aid; tapping it used to hand its
+                // `oid` to the player, which either failed with 稿件不存在 or opened an unrelated
+                // video. Those rows are now display-only, so the click target is disabled.
+                enabled = onClick != null,
+                onClick = { onClick?.invoke() },
             ),
     ) {
         Box(
@@ -381,6 +406,18 @@ private fun HistoryRow(
                 fontSize = 11.sp,
                 modifier = Modifier.padding(top = 2.dp),
             )
+            if (badge != null) {
+                Text(
+                    text = badge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 9.sp,
+                    modifier = Modifier
+                        .padding(top = 3.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                )
+            }
             Text(
                 text = progressText,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

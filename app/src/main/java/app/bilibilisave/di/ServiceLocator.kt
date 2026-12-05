@@ -37,6 +37,20 @@ import okhttp3.OkHttpClient
  */
 object ServiceLocator {
 
+    /**
+     * One scope for the fire-and-forget startup work, instead of a fresh
+     * `CoroutineScope(SupervisorJob() + Dispatchers.IO)` per call.
+     *
+     * `scheduleCacheMaintenance()` and `refreshAccount()` run on every cold start and can also be
+     * triggered from other places; each call used to allocate its own scope whose job was never
+     * referenced and never cancelled, so repeated calls accumulated live coroutines and their
+     * parents were unreachable. One process-lifetime scope with a supervisor job is what these
+     * tasks actually want: a failure in one must not cancel the other, and the scope lives as
+     * long as the process, which matches the work they do.
+     */
+    private val backgroundScope =
+        CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     lateinit var cookieJar: BiliCookieJar
         private set
 
@@ -145,7 +159,7 @@ object ServiceLocator {
      */
     fun scheduleCacheMaintenance() {
         if (!initialized) return
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+        backgroundScope.launch {
             if (PlaybackGuard.isActive) return@launch
             runCatching { VodCache.reconcile() }
             // Retention runs after the cleanup: acting on ghost rows first keeps the ranking
@@ -163,7 +177,7 @@ object ServiceLocator {
      */
     fun refreshAccount() {
         if (!initialized) return
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+        backgroundScope.launch {
             val (code, nav) = runCatching { api.navInfoChecked() }.getOrNull() ?: return@launch
             val data = nav ?: return@launch
             // Only trust a request the server actually answered: a risk-control reply also

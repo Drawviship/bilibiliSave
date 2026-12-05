@@ -11,9 +11,17 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!--
+        `allowBackup` is deliberately false. The Bilibili session cookies (`SESSDATA` /
+        `bili_jct` / `DedeUserID`) live in plain SharedPreferences, and Android 12+ Auto Backup
+        includes every preference by default. Turning backup off keeps the promise made in
+        AGENTS.md — the cookie never leaves the device — instead of silently uploading it to
+        Google's cloud. It also stops a device-to-device transfer from copying a session that
+        belongs to the old phone.
+    -->
     <application
         android:name=".BiliSaveApp"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher"

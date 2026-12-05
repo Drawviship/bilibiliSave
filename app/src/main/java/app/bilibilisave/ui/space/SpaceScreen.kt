@@ -41,7 +41,9 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -64,7 +66,20 @@ import app.bilibilisave.ui.motion.ShimmerBlock
 import app.bilibilisave.ui.motion.StaggeredEnter
 import app.bilibilisave.ui.motion.pressScale
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+
+/** `/x/space/wbi/arc/search` page size. Must match the `ps` the API is called with. */
+private const val SPACE_PAGE_SIZE = 25
+
+/** -799 is this endpoint's risk-control answer; it is not a generic load failure. */
+private fun spaceErrorMessage(failure: Throwable): String = when {
+    failure is BiliApiException && failure.isRiskControlled ->
+        "B 站限制了这个接口的访问频率（${failure.code}），稍后再试"
+    failure.message.orEmpty().contains("-799") ->
+        "B 站限制了这个接口的访问频率，稍后再试"
+    else -> failure.message ?: "投稿加载失败"
+}
 
 /**
  * An uploader's space: avatar, follower count and their video grid.
@@ -135,23 +150,55 @@ fun SpaceScreen(
         error = null
         val stat = ServiceLocator.api.spaceStat(mid)
         follower = stat?.followerCount ?: 0
-        val first = runCatching { ServiceLocator.api.spaceVideos(mid, 1) }
+        val first = runCatching { ServiceLocator.api.spaceVideos(mid, 1, SPACE_PAGE_SIZE) }
         first.onSuccess {
             videos = it
             page = 1
-            hasMore = it.size >= 20
+            hasMore = it.size >= SPACE_PAGE_SIZE
         }.onFailure {
-            error = if (it.message.orEmpty().contains("-799")) {
-                "B 站限制了这个接口的访问频率，稍后再试"
-            } else {
-                it.message ?: "投稿加载失败"
-            }
+            error = spaceErrorMessage(it)
         }
         loading = false
     }
 
-
     val gridState = rememberLazyGridState()
+
+    // Paging: the grid used to request `page = 1` only and never touch `page`/`hasMore` again, so
+    // an uploader with more than one page of videos showed 25 rows and no way to reach the rest.
+    // Trigger off the layout info rather than a derived state so this survives recomposition.
+    val currentHasMore by rememberUpdatedState(hasMore)
+    val currentLoadingMore by rememberUpdatedState(loadingMore)
+    val currentPage by rememberUpdatedState(page)
+    LaunchedEffect(gridState, mid) {
+        snapshotFlow {
+            val info = gridState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            last >= info.totalItemsCount - 3 && info.totalItemsCount > 0
+        }
+            .distinctUntilChanged()
+            .collect { atEnd ->
+                if (!atEnd) return@collect
+                if (!currentHasMore || currentLoadingMore || loading) return@collect
+                val next = currentPage + 1
+                loadingMore = true
+                runCatching { ServiceLocator.api.spaceVideos(mid, next, SPACE_PAGE_SIZE) }
+                    .onSuccess { more ->
+                        // De-dup by videoKey: the endpoint can repeat the last row of the previous
+                        // page, and a duplicate key crashes LazyVerticalGrid.
+                        val known = videos.mapTo(HashSet()) { it.videoKey }
+                        videos = videos + more.filterNot { it.videoKey in known }
+                        page = next
+                        hasMore = more.size >= SPACE_PAGE_SIZE
+                    }
+                    .onFailure { failure ->
+                        // Stop paging but keep what is on screen; the retry is a manual scroll up
+                        // and down, which re-arms the flow.
+                        hasMore = false
+                        error = spaceErrorMessage(failure)
+                    }
+                loadingMore = false
+            }
+    }
 
     Scaffold(
         topBar = {

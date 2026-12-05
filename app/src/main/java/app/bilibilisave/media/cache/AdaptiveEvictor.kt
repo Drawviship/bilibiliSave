@@ -76,9 +76,32 @@ class AdaptiveEvictor(
             synchronized(lock) { order.remove(victim) }
             removed++
         }
+        prune(cache)
         if (removed > 0) {
             Log.i(TAG, "trim: removed=$removed freed=${freed / 1024 / 1024}MB")
         }
+    }
+
+    /**
+     * Drops keys whose bytes no longer exist from the LRU map.
+     *
+     * [onSpanRemoved] normally keeps the map in step with the cache, but it only fires for
+     * removals media3 performs itself. A key can stop existing without that callback — the cache
+     * being rebuilt, a removal through a path that does not report, or an entry that was only ever
+     * touched but never written. Those keys used to stay in `order` for the life of the process,
+     * so a long session slowly accumulated entries that could never become a victim (their byte
+     * count is 0). This runs after every trim, which is the only time the map is walked anyway.
+     */
+    private fun prune(cache: Cache) {
+        val gone = synchronized(lock) {
+            order.keys.filter { key ->
+                runCatching { cache.getCachedBytes(key, 0, Long.MAX_VALUE) <= 0 }
+                    .getOrDefault(true)
+            }
+        }
+        if (gone.isEmpty()) return
+        synchronized(lock) { gone.forEach { order.remove(it) } }
+        Log.i(TAG, "pruned ${gone.size} stale LRU entries")
     }
 
     private fun pickVictim(cache: Cache): String? {
@@ -88,6 +111,10 @@ class AdaptiveEvictor(
         // Fallback for keys present before this evictor saw a callback (e.g. existing spans on
         // cold start): anything unprotected is fair game, oldest-in-index first.
         val known = runCatching { cache.keys.toList() }.getOrDefault(emptyList())
-        return known.firstOrNull { !isProtected(it) && it !in ordered }
+        val fallback = known.firstOrNull { !isProtected(it) && it !in ordered } ?: return null
+        // Record it in the LRU map: otherwise every later pass rediscovers it through this O(n)
+        // scan, and the map never learns about keys that only exist on disk.
+        synchronized(lock) { order[fallback] = System.currentTimeMillis() }
+        return fallback
     }
 }

@@ -272,14 +272,29 @@ fun FeedScreen(
 
                                 if (state.error != null && state.items.isNotEmpty()) {
                                     item(span = { GridItemSpan(maxLineSpan) }) {
-                                        Box(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            contentAlignment = Alignment.Center,
+                                        // Tappable: a failed page is recoverable, but the "near
+                                        // the bottom" trigger does not change when a request
+                                        // fails, so a plain red line left the feed stuck there
+                                        // until the user pulled to refresh (which threw away
+                                        // everything already scrolled past).
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable { viewModel.retryLoadMore() }
+                                                .padding(vertical = 12.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
                                         ) {
                                             Text(
                                                 text = state.error ?: "",
                                                 color = MaterialTheme.colorScheme.error,
                                                 fontSize = 12.sp,
+                                            )
+                                            Text(
+                                                text = "点击重试",
+                                                color = MaterialTheme.colorScheme.primary,
+                                                fontSize = 11.sp,
+                                                modifier = Modifier.padding(top = 4.dp),
                                             )
                                         }
                                     }
@@ -299,6 +314,32 @@ fun FeedScreen(
                                     .fillMaxSize()
                                     .background(MaterialTheme.colorScheme.background),
                             )
+                        }
+
+                        // "Loaded successfully, but there is nothing to show": every card was
+                        // filtered out by the dislike list, or the endpoint returned an empty page.
+                        // This used to fall through to an empty grid — a blank white screen with no
+                        // text and no way to retry.
+                        columnScope.AnimatedVisibility(
+                            visible = state.items.isEmpty() && !state.isLoading && state.error == null,
+                            enter = EnterTransition.None,
+                            exit = fadeOut(motion.tweenSpec(160, easing = Motion.Eased)),
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxSize(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                            ) {
+                                Text(
+                                    text = if (state.offlineMode) "离线模式下没有可显示的内容" else "暂时没有可推荐的内容",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 13.sp,
+                                )
+                                Button(
+                                    onClick = viewModel::refresh,
+                                    modifier = Modifier.padding(top = 12.dp),
+                                ) { Text("重试") }
+                            }
                         }
                     }
                 }

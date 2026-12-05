@@ -15,7 +15,13 @@ class BiliSaveApp : Application(), SingletonImageLoader.Factory {
         super.onCreate()
         ServiceLocator.init(this)
         NetworkMonitor.init(this)
-        ServiceLocator.ensureBackgroundFill()
+        // `ensureBackgroundFill()` is deliberately NOT called here. It uses `force = true`
+        // (ExistingWorkPolicy.REPLACE) to break a work request out of a long backoff, but this
+        // process may itself have been started *by* WorkManager to run PrefetchWorker: replacing
+        // the unique work from Application.onCreate then cancels the very worker we were launched
+        // for, and no video is ever downloaded in that process. The force-nudge now happens from
+        // MainActivity.onActivityCreated, i.e. only when a user actually opens the app.
+        //
         // Evicted bytes and playback-only writes otherwise pile up invisibly, making "已用" on
         // the cache screen disagree with what the list can actually play or free.
         ServiceLocator.scheduleCacheMaintenance()

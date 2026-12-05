@@ -341,6 +341,28 @@ fun PlayerScreen(
     // by half of it made the controls look like they were flying in from off-screen.
     val controlOffsetPx = with(density) { 12.dp.roundToPx() }
 
+    // Auto-delete only happens once playback is over: removing bytes from under a running
+    // decoder would abort the stream the user is still watching.
+    //
+    // This effect is declared *before* the ownership/guard effect below on purpose. Compose
+    // disposes effects in reverse declaration order, so declaring it first means the player is
+    // released before these bytes are removed. It used to be declared last, which made the delete
+    // run while `CacheDataSource` still held the same files open — hundreds of megabytes removed
+    // on the main thread with the handle live.
+    DisposableEffect(Unit) {
+        onDispose {
+            if (pendingDelete && !deleteDone && ServiceLocator.settings.deleteAfterWatch) {
+                deleteDone = true
+                val meta = CachedMetaStore.get(videoKey) ?: return@onDispose
+                CoroutineScope(Dispatchers.IO).launch {
+                    // The ownership effect has already run by now, so nothing is reading these
+                    // bytes any more.
+                    VodCache.removeCached(meta)
+                }
+            }
+        }
+    }
+
     // The strip above the video is black, so the status bar icons must switch to light for the
     // duration of this screen and go back to the theme's dark icons afterwards.
     //
@@ -982,22 +1004,13 @@ fun PlayerScreen(
         }
     }
 
-    // Auto-delete only happens once playback is over: removing bytes from under a running
-    // decoder would abort the stream the user is still watching. The delete runs off the main
-    // thread — a 1080P entry is hundreds of megabytes and `removeCached` walks every key.
-    DisposableEffect(Unit) {
-        onDispose {
-            if (pendingDelete && !deleteDone && ServiceLocator.settings.deleteAfterWatch) {
-                deleteDone = true
-                val meta = CachedMetaStore.get(videoKey) ?: return@onDispose
-                CoroutineScope(Dispatchers.IO).launch { VodCache.removeCached(meta) }
-            }
-        }
-    }
-
-    // Auto-hide the controls while playing.
-    LaunchedEffect(controlsVisible, isPlaying) {
-        if (controlsVisible && isPlaying) {
+    // Auto-hide the controls while playing. `scrubbing` is part of the key and the guard: the
+    // bottom bar holds the seek Slider, and hiding it mid-drag un-composes the Slider so its
+    // `onValueChangeFinished` never fires. `scrubbing` then stayed true forever, and because the
+    // position update is gated on `!scrubbing` the progress bar froze at the drag target while the
+    // video kept playing.
+    LaunchedEffect(controlsVisible, isPlaying, scrubbing) {
+        if (controlsVisible && isPlaying && !scrubbing) {
             delay(4500)
             controlsVisible = false
         }

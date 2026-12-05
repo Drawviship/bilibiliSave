@@ -220,6 +220,14 @@ object PrefetchQueue {
         return pending.values.minByOrNull { it.priority }?.also { pending.remove(it.bvid) }
     }
 
+    /**
+     * Records why a bvid failed, without touching the queue.
+     *
+     * Locked like every other mutation: `persist()` serialises the whole `pending` map, so a
+     * write racing with `next()`/`requeue()` could snapshot a half-updated map and persist a job
+     * that had just been removed.
+     */
+    @Synchronized
     fun markFailed(context: Context, bvid: String, reason: String) {
         failed[bvid] = reason
         persist(context)
@@ -252,11 +260,22 @@ object PrefetchQueue {
         return true
     }
 
+    /**
+     * Reads are locked too, so they observe a consistent snapshot.
+     *
+     * `pending` is a `ConcurrentHashMap`, so an unlocked read would not throw — but it can see a
+     * map that a concurrent `next()`/`requeue()` has half-updated, which showed up as the download
+     * page briefly reporting a job as both running and still queued. Locking the whole mutation
+     * path (this is the same monitor `persist()` serialises under) makes count/list agree with
+     * what is actually waiting.
+     */
+    @Synchronized
     fun pendingCount(context: Context): Int {
         init(context)
         return pending.size
     }
 
+    @Synchronized
     fun all(context: Context): List<PrefetchJob> {
         init(context)
         return pending.values.sortedBy { it.priority }
@@ -271,6 +290,7 @@ object PrefetchQueue {
         return removed
     }
 
+    @Synchronized
     fun clear(context: Context) {
         pending.clear()
         failed.clear()

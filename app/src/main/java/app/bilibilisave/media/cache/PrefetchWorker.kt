@@ -113,6 +113,9 @@ class PrefetchWorker(
                 ServiceLocator.mediaClient,
                 // Read per job: changing the setting applies to the next video, no restart.
                 threads = settings.downloadThreads,
+                // Leave room for the trailing backfill pass, and do not let the optional sidecars
+                // of one video consume the whole run.
+                deadlineMillis = startedAt + MAX_RUN_MILLIS - BACKFILL_RESERVE_MILLIS,
             )
             if (!ok) {
                 // Re-queue instead of dropping: `next()` already removed the job, and a transient

@@ -31,8 +31,32 @@ data class HistoryItem(
     @SerialName("view_at") val viewAt: Long = 0,
     @SerialName("author_name") val authorName: String = "",
     @SerialName("author_mid") val authorMid: Long = 0,
+    /**
+     * What kind of row this is: `archive` (a normal video), `live` (a live room), `pgc` (a
+     * bangumi episode), `article`, `cheese`, … Only `archive` rows have an aid/bvid and can be
+     * opened by the player. Before this field existed, `ignoreUnknownKeys` dropped it and every
+     * row — a live room, a bangumi episode — was handed to the player as if its `oid` were an
+     * archive aid, which either failed with 稿件不存在 or opened an unrelated video whose aid
+     * happened to equal that number.
+     */
+    val business: String = "",
     val history: HistoryRef? = null,
 ) {
+    /** Whether this row points at a video the player can actually resolve. */
+    val playable: Boolean
+        get() = business.isBlank() || business == "archive"
+
+    /** Short label for rows the player cannot open, or null when the row is playable. */
+    val unsupportedLabel: String?
+        get() = when {
+            playable -> null
+            business == "live" -> "直播"
+            business == "pgc" -> "番剧"
+            business == "article" -> "专栏"
+            business == "cheese" -> "课程"
+            else -> "不支持"
+        }
+
     val videoKey: String
         get() = history?.bvid?.takeIf { it.isNotBlank() }
             ?: history?.oid?.let { "av$it" }

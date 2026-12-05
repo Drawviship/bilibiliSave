@@ -32,6 +32,12 @@ data class FeedUiState(
     val source: FeedSource = FeedSource.PC,
     /** True while the list being shown is the on-disk cache rather than the live feed. */
     val offlineMode: Boolean = false,
+    /**
+     * Bumped by [FeedViewModel.retryLoadMore]. The list only auto-triggers `loadMore()` from a
+     * `LaunchedEffect` keyed on "scrolled to the bottom", and a failed page leaves that predicate
+     * unchanged — so without a changing key the feed sat on the error row and never asked again.
+     */
+    val loadMoreAttempt: Int = 0,
 )
 
 @OptIn(kotlinx.coroutines.FlowPreview::class)
@@ -52,6 +58,19 @@ class FeedViewModel : ViewModel() {
 
     private var activeSource: FeedSource = ServiceLocator.settings.feedSource
     private var job: Job? = null
+
+    /**
+     * Separate from [job]: `refresh()` cancelling [job] used to leave a `loadMore` in flight with
+     * its own cursor, so both sides advanced the cursor and a whole page was skipped.
+     */
+    private var loadMoreJob: Job? = null
+
+    /**
+     * Bumped on every refresh. A response whose generation no longer matches is discarded, which
+     * is what stops a slow `loadMore` from appending to a list that a newer refresh already
+     * replaced.
+     */
+    private var generation = 0
 
     init {
         refresh()
@@ -100,6 +119,9 @@ class FeedViewModel : ViewModel() {
         if (_state.value.offlineMode) return
         val cached = CachedMetaStore.all().map { it.toFeedItem() }
         job?.cancel()
+        loadMoreJob?.cancel()
+        // The cached list replaces everything on screen; any page still in flight is stale.
+        generation++
         _state.update {
             it.copy(
                 items = cached,
@@ -141,10 +163,15 @@ class FeedViewModel : ViewModel() {
             return
         }
         job?.cancel()
+        // A superseded loadMore must not append to the list this refresh is about to replace.
+        loadMoreJob?.cancel()
+        generation++
+        val myGeneration = generation
         _state.update {
             it.copy(
                 isRefreshing = it.items.isNotEmpty(),
                 isLoading = it.items.isEmpty(),
+                isLoadingMore = false,
                 error = null,
                 source = activeSource,
             )
@@ -155,6 +182,7 @@ class FeedViewModel : ViewModel() {
                 api.ensureAuth()
                 loadPage()
             }.onSuccess { page ->
+                if (myGeneration != generation) return@onSuccess
                 val visible = page.items.filterNot { DislikeStore.isBlocked(it.videoKey, it.owner?.mid) }
                 // Cursor ownership: web feed = page number, app feed = last card's `idx`.
                 advanceCursor(page.nextCursor)
@@ -165,7 +193,11 @@ class FeedViewModel : ViewModel() {
                         isRefreshing = false,
                         error = null,
                         offlineMode = false,
-                        endReached = visible.isEmpty(),
+                        // `endReached` is about the raw page, not the filtered one. Judging it on
+                        // `visible` meant that a page consisting entirely of blocked uploaders —
+                        // easy once a few high-frequency UPs are blocked — set endReached and made
+                        // loadMore return early forever, so nothing after that page was reachable.
+                        endReached = page.items.isEmpty(),
                     )
                 }
                 ServiceLocator.observeFeedPage(visible)
@@ -200,9 +232,13 @@ class FeedViewModel : ViewModel() {
         if (current.isLoading || current.isLoadingMore || current.isRefreshing || current.endReached) return
         if (current.items.isEmpty()) return
         _state.update { it.copy(isLoadingMore = true, error = null) }
-        viewModelScope.launch {
+        val myGeneration = generation
+        loadMoreJob = viewModelScope.launch {
             runCatching { loadPage() }
                 .onSuccess { loaded ->
+                    // Discard a page that belongs to a list a newer refresh already replaced: it
+                    // would append stale rows and its cursor is no longer the right one.
+                    if (myGeneration != generation) return@onSuccess
                     val visible = loaded.items.filterNot { DislikeStore.isBlocked(it.videoKey, it.owner?.mid) }
                     advanceCursor(loaded.nextCursor)
                     _state.update {
@@ -212,16 +248,31 @@ class FeedViewModel : ViewModel() {
                         it.copy(
                             items = merged,
                             isLoadingMore = false,
-                            endReached = visible.isEmpty(),
+                            // Raw page, not the filtered result — see refresh().
+                            endReached = loaded.items.isEmpty(),
+                            // A page that was filtered away entirely (or a short page) must not
+                            // leave the grid empty with no explanation, and it must not stop the
+                            // feed either: the caller keeps paging.
+                            error = null,
                         )
                     }
                     ServiceLocator.observeFeedPage(visible)
                 }
                 .onFailure { error ->
-                    if (error is CancellationException) throw error
+                    if (error is CancellationException) {
+                        _state.update { it.copy(isLoadingMore = false) }
+                        return@onFailure
+                    }
                     _state.update { it.copy(isLoadingMore = false, error = error.toUserMessage()) }
                 }
         }
+    }
+
+    /** Manual retry for a page that failed: clears the error and asks for the same page again. */
+    fun retryLoadMore() {
+        if (_state.value.isLoadingMore) return
+        _state.update { it.copy(error = null, loadMoreAttempt = it.loadMoreAttempt + 1) }
+        loadMore()
     }
 
     private suspend fun loadPage(): LoadedPage = when (activeSource) {

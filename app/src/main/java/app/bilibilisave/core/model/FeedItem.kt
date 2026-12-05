@@ -36,8 +36,40 @@ data class FeedItem(
      */
     val videoKey: String get() = bvid?.takeIf { it.isNotBlank() } ?: "av$id"
 
-    val isVideo: Boolean get() = !bvid.isNullOrBlank() || id > 0
+    /**
+     * Whether this card can be opened by the player.
+     *
+     * `goto` is the card's type: `av` (an archive, what we want), `live` (a live room — its `id`
+     * is a *room id*, not an aid), `bangumi`, `article`, `cheese`, … The old check was
+     * "has a bvid or a positive id", which is true for a live card too, so live rooms leaked into
+     * the feed and the prefetch queue: tapping one failed with 缺少 cid, and prefetching one burned
+     * request budget and quota on a stream that can never be cached.
+     *
+     * A blank `goto` still counts as a video: the App feed does not send the field, and rejecting
+     * it there would empty the list.
+     */
+    val isVideo: Boolean
+        get() {
+            val kind = goto?.lowercase()
+            if (kind != null && kind in NON_VIDEO_GOTO) return false
+            return !bvid.isNullOrBlank() || id > 0
+        }
+
     val durationSeconds: Long get() = duration
+
+    private companion object {
+        /** `goto` values that are not playable archives. */
+        val NON_VIDEO_GOTO = setOf(
+            "live",
+            "bangumi",
+            "pgc",
+            "article",
+            "cheese",
+            "ogv",
+            "special",
+            "activity",
+        )
+    }
 }
 
 @Serializable

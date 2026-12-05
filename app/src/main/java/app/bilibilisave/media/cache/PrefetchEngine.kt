@@ -4,7 +4,6 @@ import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import app.bilibilisave.core.model.Comment
-import app.bilibilisave.core.model.FeedItem
 import app.bilibilisave.core.net.BiliApiException
 import app.bilibilisave.data.BiliApi
 import kotlinx.coroutines.async
@@ -35,6 +34,16 @@ object PrefetchEngine {
         api: BiliApi,
         client: OkHttpClient,
         threads: Int = CacheSettings.DEFAULT_DOWNLOAD_THREADS,
+        /**
+         * Wall clock (epoch millis) after which the trailing danmaku/comment work is skipped.
+         *
+         * The two tracks themselves are not cut short — abandoning a download halfway only leaves
+         * bytes that the next attempt has to re-verify — but the sidecars are optional, and a
+         * 20-minute video used to spend minutes fetching 20 danmaku segments plus six reply
+         * threads after the bytes were already on disk. That ate the whole 8-minute worker window,
+         * so the queue drained one video per run.
+         */
+        deadlineMillis: Long = Long.MAX_VALUE,
     ): Boolean {
         if (!VodCache.isInitialized()) return false
         val existing = CachedMetaStore.get(job.bvid)
@@ -161,13 +170,36 @@ object PrefetchEngine {
                     // sweep treated every deep-page prefetch as "slid off the feed" and deleted it
                     // after three refreshes. Downloading it *is* the user showing interest.
                     lastSeenAt = now,
+                    // Stamp the layout this row was written with so a future field change can
+                    // migrate it instead of having to clear the whole cache.
+                    schemaVersion = CachedMetaStore.CURRENT_SCHEMA,
                 ),
             )
 
             // Cache the comments together with the bytes: a cached video must be watchable —
-            // and feel complete — with no network at all.
-            prefetchDanmaku(api, cid, job.duration.takeIf { it > 0 } ?: info.timelength / 1000)
-            prefetchDetailAndComments(api, job.bvid)
+            // and feel complete — with no network at all. Both steps are optional and bounded by
+            // the caller's deadline; whatever is skipped is picked up by `backfillDanmaku` /
+            // `backfillComments` on a later run, which is also where the request budget lives.
+            if (System.currentTimeMillis() < deadlineMillis) {
+                prefetchDanmaku(
+                    api = api,
+                    cid = cid,
+                    durationSeconds = job.duration.takeIf { it > 0 } ?: info.timelength / 1000,
+                    // A fresh prefetch does not have to land all 20 segments in one go: the
+                    // remaining ones are picked up by `backfillDanmaku`, which is explicitly
+                    // bounded. Spending the whole worker window on danmaku is what left the queue
+                    // showing "等待下载" for minutes.
+                    maxNewSegments = MAX_INITIAL_DANMAKU_SEGMENTS,
+                    deadlineMillis = deadlineMillis,
+                )
+            } else {
+                Log.i(TAG, "deadline hit before danmaku ${job.bvid}")
+            }
+            if (System.currentTimeMillis() < deadlineMillis) {
+                prefetchDetailAndComments(api, job.bvid, deadlineMillis)
+            } else {
+                Log.i(TAG, "deadline hit before comments ${job.bvid}")
+            }
 
             Log.i(TAG, "prefetched ${job.bvid}/$cid (${video.height}p, ${video.codecs})")
             return true
@@ -281,22 +313,6 @@ object PrefetchEngine {
         return done + replyPages
     }
 
-    /** Builds a queue job from a feed card. */
-    fun FeedItem.toJob(priority: Int): PrefetchJob? {
-        val id = bvid ?: return null
-        if (cid <= 0) return null
-        return PrefetchJob(
-            bvid = id,
-            cid = cid,
-            title = title,
-            cover = cover,
-            upName = owner?.name,
-            duration = durationSeconds,
-            priority = priority,
-            enqueuedAt = System.currentTimeMillis(),
-        )
-    }
-
     /**
      * Downloads every 6-minute danmaku segment of a video, skipping spans already on disk.
      *
@@ -384,7 +400,11 @@ object PrefetchEngine {
      * Comments are addressed by `aid`, which a `BV…` key does not carry, so this goes through the
      * view endpoint once and reuses the result for the 简介 pane as well.
      */
-    private suspend fun prefetchDetailAndComments(api: BiliApi, videoKey: String) {
+    private suspend fun prefetchDetailAndComments(
+        api: BiliApi,
+        videoKey: String,
+        deadlineMillis: Long = Long.MAX_VALUE,
+    ) {
         val detail = runCatching { api.videoDetail(videoKey) }.getOrNull() ?: return
         CommentStore.writeDetail(videoKey, detail)
 
@@ -402,6 +422,7 @@ object PrefetchEngine {
         // Remember the aid with the cache entry: offline, a BV-keyed video has no other way to
         // recover it and the comment tab would be unusable.
         CachedMetaStore.updateAid(videoKey, oid)
+        if (System.currentTimeMillis() >= deadlineMillis) return
         val feed = runCatching { api.comments(oid, page = 1) }.getOrNull() ?: return
         CommentStore.writePage(videoKey, 1, feed.total, feed.comments)
 
@@ -413,7 +434,14 @@ object PrefetchEngine {
         // Every thread is remembered in [ThreadHintStore], not only the ones this budget can
         // reach: backfill consumes the hint list, which is how a 100-reply thread eventually
         // becomes complete instead of waiting for a run that happens to give it 6 requests.
+        //
+        // The hint list is written before the deadline check: it is free (no request) and it is
+        // what lets a later run finish the job this one had to abandon.
         ThreadHintStore.add(videoKey, oid, feed.comments)
+        if (System.currentTimeMillis() >= deadlineMillis) {
+            Log.i(TAG, "deadline hit after page1 $videoKey; thread pages deferred to backfill")
+            return
+        }
         val budget = intArrayOf(MAX_INITIAL_REPLY_REQUESTS)
         val spent = cacheThreads(
             api = api,
@@ -604,4 +632,13 @@ object PrefetchEngine {
 
     /** Segments one backfill run may add per video. */
     private const val MAX_DANMAKU_BACKFILL_SEGMENTS = 6
+
+    /**
+     * Segments a fresh prefetch may add in one go.
+     *
+     * Deliberately the same order as the backfill budget rather than all 20: a 20-minute video
+     * needs 4 segments, but a 2-hour one would spend 20 requests (plus the 250ms gaps) before the
+     * worker even reached the comments. The rest is topped up by `backfillDanmaku` on later runs.
+     */
+    private const val MAX_INITIAL_DANMAKU_SEGMENTS = 6
 }

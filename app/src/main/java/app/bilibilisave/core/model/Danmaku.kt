@@ -92,10 +92,17 @@ object DanmakuParser {
             val field = tag ushr 3
             val wire = tag and 0x7
             if (field == FIELD_ELEMS && wire == WIRE_LENGTH_DELIMITED) {
-                val length = reader.readVarint().toInt()
-                val end = reader.position + length
+                // The length is untrusted: a half-written file, a truncated response or an HTML
+                // error page served by a CDN all produce garbage here. `toInt()` on a huge varint
+                // wraps negative, and `position + length` then walks backwards — the rest of the
+                // segment threw AIOOBE, which `parse()` swallowed, so an entire 6-minute segment
+                // silently disappeared with nothing in the log. Validate before using it.
+                val length = reader.readVarint()
+                if (length <= 0 || length > bytes.size - reader.position) break
+                val end = reader.position + length.toInt()
                 readElem(reader, end)?.let(result::add)
-                reader.position = end.coerceAtMost(bytes.size)
+                // Always advance past the element we just read, even if `readElem` gave up early.
+                reader.position = end
             } else {
                 reader.skip(wire)
             }
@@ -172,11 +179,15 @@ private class ProtoReader(private val buf: ByteArray) {
     }
 
     fun readString(): String {
-        val length = readVarint().toInt()
+        val length = readVarint()
+        // Same untrusted-length problem as the element loop: a negative or oversized value must
+        // not be turned into a substring range. Clamp to what is actually left in the buffer.
         if (length <= 0) return ""
-        val end = (position + length).coerceAtMost(buf.size)
-        val text = String(buf, position, end - position, Charsets.UTF_8)
-        position = end
+        val remaining = buf.size - position
+        if (remaining <= 0) return ""
+        val take = if (length > remaining) remaining else length.toInt()
+        val text = String(buf, position, take, Charsets.UTF_8)
+        position += take
         return text
     }
 
@@ -185,8 +196,10 @@ private class ProtoReader(private val buf: ByteArray) {
             0 -> readVarint()
             1 -> position = (position + 8).coerceAtMost(buf.size)
             2 -> {
-                val length = readVarint().toInt()
-                position = (position + length).coerceAtMost(buf.size)
+                val length = readVarint()
+                if (length <= 0) return
+                val remaining = buf.size - position
+                position = if (length > remaining) buf.size else position + length.toInt()
             }
             5 -> position = (position + 4).coerceAtMost(buf.size)
             else -> position = buf.size

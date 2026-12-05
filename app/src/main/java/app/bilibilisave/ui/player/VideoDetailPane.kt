@@ -49,7 +49,10 @@ import coil3.request.ImageRequest
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -574,14 +577,32 @@ fun CommentPane(
         return
     }
 
-    val shouldLoadMore by remember {
-        derivedStateOf {
-            val last = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            hasMore && last >= comments.lastIndex - 2
+    // `comments` / `hasMore` / `loadingMore` are plain parameters, so a `remember { derivedStateOf }`
+    // would capture the values from the first composition forever: with an empty list on the first
+    // frame `lastIndex` is -1, the predicate stays false, and scrolling to the bottom never asks
+    // for page 2. Read them through `rememberUpdatedState` so the snapshot-flow below always sees
+    // the current values, and drive it off the layout info instead of a derived state.
+    val currentComments by rememberUpdatedState(comments)
+    val currentHasMore by rememberUpdatedState(hasMore)
+    val currentLoadingMore by rememberUpdatedState(loadingMore)
+    val currentOnLoadMore by rememberUpdatedState(onLoadMore)
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            val total = info.totalItemsCount
+            // Near the end of what is currently laid out, and there is a row below to reveal.
+            last >= total - 3 && total > 0
         }
-    }
-    androidx.compose.runtime.LaunchedEffect(shouldLoadMore) {
-        if (shouldLoadMore) onLoadMore()
+            .distinctUntilChanged()
+            .collect { atEnd ->
+                if (!atEnd) return@collect
+                // No-op while a page is already in flight, and once the last page has arrived:
+                // `hasMore == false` means there is nothing left to fetch.
+                if (!currentHasMore || currentLoadingMore) return@collect
+                if (currentComments.isEmpty()) return@collect
+                currentOnLoadMore()
+            }
     }
 
     LazyColumn(

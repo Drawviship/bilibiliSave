@@ -292,8 +292,18 @@ object CommentStore {
         }
     }
 
-    /** `<sanitizedVideoKey>_<detail|pN|rRoot_pN>.json` */
-    private val KEYED_FILE = Regex("^(.*)_(?:detail|p\\d+|r\\d+_p\\d+)\\.json$")
+    /**
+     * `<sanitizedVideoKey>_<detail|pN|rRoot_pN>.json`
+     *
+     * The video key group is *non-greedy*. With a greedy `.*` the regex still matched, but it
+     * consumed the reply marker too: `BV1xx411c7mD_r111_p1.json` produced the key
+     * `BV1xx411c7mD_r111` instead of `BV1xx411c7mD`. Every reply page therefore landed in a
+     * group of its own, so [trimToQuotaNow] — which exists precisely to delete a video's files
+     * all-or-nothing — could delete the description and `p1` and leave the thread pages behind.
+     * A video key cannot contain `_r<digits>_p<digits>` at the end, so the non-greedy prefix is
+     * unambiguous.
+     */
+    private val KEYED_FILE = Regex("^(.*?)_(?:detail|p\\d+|r\\d+_p\\d+)\\.json$")
 
     private fun now(): Long = System.currentTimeMillis()
 }
