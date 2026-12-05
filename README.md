@@ -1,6 +1,6 @@
 # bilibiliSave
 
-`v0.7.7` · Android 26+ · Kotlin + Jetpack Compose · GPL-3.0
+`v0.7.8` · Android 26+ · Kotlin + Jetpack Compose · GPL-3.0
 
 一个 **Android 单端** 的 B 站第三方客户端。与常见竞品不同，它的核心特色不是「刷得更爽」，而是
 **推荐流驱动的自动预缓存**：后台沿着推荐流（从第 3 页起，避开首页那几屏）自己往后翻，把翻到的视频
