@@ -17,7 +17,6 @@ bilibiliSave 本体以 **GPL-3.0** 发布（见 [`LICENSE`](LICENSE)）。软件
 | [AndroidX Activity Compose](https://developer.android.com/jetpack/androidx) | `ComponentActivity` / `setContent` | Apache-2.0 | © The Android Open Source Project |
 | [AndroidX Lifecycle](https://developer.android.com/jetpack/androidx) | ViewModel / 生命周期 | Apache-2.0 | © The Android Open Source Project |
 | [AndroidX WorkManager](https://developer.android.com/jetpack/androidx) | 后台预取任务调度 | Apache-2.0 | © The Android Open Source Project |
-| [AndroidX Navigation Compose](https://developer.android.com/jetpack/androidx) | 已引入但导航仍走手写返回栈（`ui/App.kt`）；当前无 import，计划后续迁移 | Apache-2.0 | © The Android Open Source Project |
 | [Jetpack Compose](https://developer.android.com/jetpack/compose)（ui / foundation / material3 / material-icons-core，经 BOM 管理） | 全部 UI | Apache-2.0 | © The Android Open Source Project |
 | [AndroidX Media3](https://developer.android.com/media/media3)（exoplayer / exoplayer-dash / ui / session / datasource-okhttp） | DASH 播放、`SimpleCache`、`MediaSessionService` | Apache-2.0 | © The Android Open Source Project |
 | [Kotlin / kotlinx.coroutines / kotlinx.serialization](https://kotlinlang.org) | 语言运行时、协程、JSON 序列化 | Apache-2.0 | © JetBrains s.r.o. and Kotlin Programming Language contributors |

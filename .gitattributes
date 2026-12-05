@@ -1,0 +1,24 @@
+# Normalize line endings so a clone on Linux/macOS gets a working `./gradlew`.
+# Without this, committing from Windows can store `gradlew` with CRLF and the
+# script fails with `bad interpreter: /bin/sh^M`.
+* text=auto eol=lf
+
+gradlew       text eol=lf
+*.sh          text eol=lf
+*.bat         text eol=crlf
+*.cmd         text eol=crlf
+*.ps1         text eol=crlf
+
+# Binary assets: never touch these.
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.webp  binary
+*.gif   binary
+*.ico   binary
+*.jar   binary
+*.jks   binary
+*.keystore binary
+*.apk   binary
+*.aab   binary
+*.so    binary

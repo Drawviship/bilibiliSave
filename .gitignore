@@ -22,3 +22,12 @@ keystore.properties
 # Local scratch: login QR codes, captured cookies, adb screenshots, helper scripts.
 .tmp/
 *.log
+
+# DrawAI canvas / motion-render scratch. These are local design artifacts, not source:
+# `.drawai-motion/` alone is ~725 MB and recurses into a Puppeteer Chromium profile
+# (`Default/Network/Cookies`, `Default/Login Data`), which must never be published.
+.drawai-cache/
+.drawai-motion/
+*.drawai.media/
+*.drawai
+*.drawio
